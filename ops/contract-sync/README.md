@@ -19,7 +19,8 @@ bytes — and it never merges a PR that is not green.
 1. Resolve the backend and MCP source branches (`git ls-remote`).
 2. Stop only if both SHAs match their successful-disposition checkpoints.
 3. Clone the backend shallow and hash every watched file:
-   `docs/generated/**`, `config/creation_cards.yml`, `config/model_capabilities.yml`.
+   `docs/generated/**` (`config/creation_cards.yml` and `config/model_capabilities.yml`
+   were retired by GEN-13591 when the catalogue moved to Postgres `/v1/contracts`).
    The list of `<blob-sha> <path>` pairs is stored as
    `/var/lib/contract-sync/last-be-watched.tsv`.
 4. Clone MCP separately and hash `src/gen_mcp_server/contracts/catalog-record/`'s
@@ -46,9 +47,9 @@ One line per consumer goes to stdout, which the unit sends to journald.
 | Repo | Regeneration | Artifacts |
 |---|---|---|
 | `gen-mcp-server` | `scripts/refresh_contracts.py --backend-path <clone> --ref origin/main` inside `CONTRACT_SYNC_MCP_IMAGE` (default `python:3.12-bookworm`, which carries git); it re-vendors every artifact and moves the pins that must change with them (action-schema hash, catalog record, rc09 tool cards). A checkout without that script falls back to the bare `MCP_REGENERATE` vendor list. A checkout that carries `tests/refresh_live_contract_fixture.py` reads Rails contracts live from its own pinned revision, so it is skipped (a backend change cannot alter it, and its regeneration needs CI-built fixtures; GEN-13143) | `src/gen_mcp_server/contracts/`, the `.source` sidecars, `tests/test_rc05_typed_actions.py`, `tests/fixtures/rc09_tool_cards.json` |
-| `gen-agentic` | copy from the backend clone, then `scripts/build_creation_card_artifact.py` inside the `gen-agentic-ci` image (`CONTRACT_SYNC_AGENTIC_IMAGE`) | `docs/generated/{vidsheet-operations-schema,vidsheet-semantic-draft-schema,user-job-enums}.json` → `src/gen/contracts/`, plus the embedded `packages/gen-mcp-server/…/creation-cards.json` |
+| `gen-agentic` | copy from the backend clone, then `scripts/build_creation_card_artifact.py` inside the `gen-agentic-ci` image (`CONTRACT_SYNC_AGENTIC_IMAGE`, `--network none`) | `docs/generated/{vidsheet-operations-schema,vidsheet-semantic-draft-schema}.json` → `src/gen/contracts/` (`user-job-enums.json` retired by GEN-13591), plus the embedded `packages/gen-mcp-server/…/creation-cards.json` |
 | `limitless-fe` | `node scripts/sync-vidsheet-contract.mjs` with `GEN_BACKEND_PATH=<clone>` (plain copy of the artifact if that script is gone) | `src/schema/vidsheets/contracts/…schema.json` + `.source.json` + `railsContract.generated.ts` |
-| `api-docs` | offline `update-mcp-tools-snapshot.mjs --aliases-repo <mcp-clone> --ref <exact-sha>`; `sync-from-backend.mjs --backend <backend-clone> --mcp-repo <mcp-clone>`; `sync_mcp_surface.py --derive-servers --mcp-src <mcp-clone>` then its normal render | both OpenAPI copies, llms files, MCP snapshot/registry and the existing public surface; skipped while the backend-sync script does not exist |
+| `api-docs` | offline `update-mcp-tools-snapshot.mjs --aliases-repo <mcp-clone> --ref <exact-sha>`; `sync-from-backend.mjs --backend <backend-clone> --mcp-repo <mcp-clone>`; `sync_mcp_surface.py --derive-servers --mcp-src <mcp-clone>` then its normal render | both OpenAPI copies, llms files, MCP snapshot/registry and the existing public surface; skipped while `sync-from-backend.mjs` is absent or still requires retired `config/creation_cards.yml` against a GEN-13591 DB-backed backend (`catalogue-contract-shape.json`) |
 
 The gen-mcp-server list is the `MCP_REGENERATE` array at the top of the script. The other
 `vendor_*.py` scripts are deliberately absent: `vendor_publish_platforms.py` reads

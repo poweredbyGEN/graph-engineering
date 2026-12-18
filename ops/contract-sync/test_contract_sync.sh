@@ -99,7 +99,7 @@ write_json() { # <file> <version> <kind>
 # a merged sync PR leaves behind.
 catch_consumer_up() {
   local artifact
-  for artifact in vidsheet-operations-schema vidsheet-semantic-draft-schema user-job-enums; do
+  for artifact in vidsheet-operations-schema vidsheet-semantic-draft-schema; do
     cp "$BE_WORK/docs/generated/$artifact.json" \
       "$CONSUMER_WORK/src/gen/contracts/$artifact.json"
   done
@@ -114,8 +114,7 @@ commit_all() { # <work-dir> <message>
 # prior successful real disposition for the next independent backend case.
 checkpoint_fixture() {
   git -C "$BE_WORK" rev-parse HEAD >"$STATE_DIR/last-be-sha"
-  git -C "$BE_WORK" ls-tree -r HEAD -- docs/generated config/creation_cards.yml \
-    config/model_capabilities.yml | awk '{print $3 "\t" $4}' >"$STATE_DIR/last-be-watched.tsv"
+  git -C "$BE_WORK" ls-tree -r HEAD -- docs/generated | awk '{print $3 "\t" $4}' >"$STATE_DIR/last-be-watched.tsv"
   git -C "$MCP_WORK" rev-parse HEAD >"$STATE_DIR/last-mcp-sha"
   git -C "$MCP_WORK" ls-tree -r HEAD -- "$MCP_RECORD/schema-paths.tsv" \
     "$MCP_RECORD/contract-paths.tsv" | awk '{print $3 "\t" $4}' >"$STATE_DIR/last-mcp-watched.tsv"
@@ -131,12 +130,10 @@ git init -q --bare --initial-branch=main "$BE_BARE"
 git init -q --bare --initial-branch=main "$CONSUMER_BARE"
 
 git init -q --initial-branch=main "$BE_WORK"
-mkdir -p "$BE_WORK/docs/generated" "$BE_WORK/config" "$BE_WORK/app"
+mkdir -p "$BE_WORK/docs/generated" "$BE_WORK/app"
 write_json "$BE_WORK/docs/generated/vidsheet-operations-schema.json" 1 operations
 write_json "$BE_WORK/docs/generated/vidsheet-semantic-draft-schema.json" 1 semantic
-write_json "$BE_WORK/docs/generated/user-job-enums.json" 1 userjob
-printf 'version: 1\n' >"$BE_WORK/config/creation_cards.yml"
-printf 'version: 1\n' >"$BE_WORK/config/model_capabilities.yml"
+write_json "$BE_WORK/docs/generated/catalogue-contract-shape.json" 1 catalogue-shape
 printf '# v1\n' >"$BE_WORK/app/foo.rb"
 commit_all "$BE_WORK" "backend v1"
 git -C "$BE_WORK" remote add origin "$BE_BARE"
@@ -148,8 +145,6 @@ cp "$BE_WORK/docs/generated/vidsheet-operations-schema.json" \
   "$CONSUMER_WORK/src/gen/contracts/vidsheet-operations-schema.json"
 cp "$BE_WORK/docs/generated/vidsheet-semantic-draft-schema.json" \
   "$CONSUMER_WORK/src/gen/contracts/vidsheet-semantic-draft-schema.json"
-cp "$BE_WORK/docs/generated/user-job-enums.json" \
-  "$CONSUMER_WORK/src/gen/contracts/user-job-enums.json"
 printf 'consumer\n' >"$CONSUMER_WORK/README.md"
 commit_all "$CONSUMER_WORK" "consumer v1"
 git -C "$CONSUMER_WORK" remote add origin "$CONSUMER_BARE"
@@ -216,8 +211,8 @@ checkpoint_fixture
 # -----------------------------------------------------------------------------
 
 printf 'T2 watched backend change produces a plan\n'
-write_json "$BE_WORK/docs/generated/user-job-enums.json" 2 userjob
-commit_all "$BE_WORK" "backend v2 user-job-enums"
+write_json "$BE_WORK/docs/generated/vidsheet-operations-schema.json" 2 operations
+commit_all "$BE_WORK" "backend v2 vidsheet-operations-schema"
 git -C "$BE_WORK" push -q origin main
 be2_sha="$(git -C "$BE_WORK" rev-parse HEAD)"
 be2_sha8="${be2_sha:0:8}"
@@ -230,7 +225,7 @@ assert_contains "T2 names the commit" "$out" \
   "commit \"chore: sync backend contracts to gen-backend-v2 $be2_sha8\""
 assert_contains "T2 plans the PR" "$out" "open PR"
 assert_contains "T2 plans the merge" "$out" "merge (fast-forward-only then rebase)"
-assert_contains "T2 names the changed path" "$out" "src/gen/contracts/user-job-enums.json"
+assert_contains "T2 names the changed path" "$out" "src/gen/contracts/vidsheet-operations-schema.json"
 assert_empty "T2 DRY_RUN pushes no branch" "$(auto_branches "$CONSUMER_BARE")"
 assert_not_contains "T2 dry run does not checkpoint the new backend" "$(state_sha)" "$be2_sha"
 assert_not_contains "T6 token is never printed" "$out" "$TOKEN_SENTINEL"
@@ -281,7 +276,7 @@ printf 'T5b watched change with a converged consumer\n'
 write_json "$BE_WORK/docs/generated/vidsheet-semantic-draft-schema.json" 2 semantic
 commit_all "$BE_WORK" "backend v2 semantic draft schema"
 git -C "$BE_WORK" push -q origin main
-# The earlier user-job-enums change is still unmerged (DRY_RUN opened no PR), so
+# The earlier vidsheet-operations-schema change is still unmerged (DRY_RUN opened no PR), so
 # catch the consumer up first: T5b isolates the converged-artifact case.
 catch_consumer_up
 commit_all "$CONSUMER_WORK" "consumer catches up"
@@ -473,8 +468,8 @@ else
 fi
 MOCK_URL="http://127.0.0.1:$(cat "$MOCK_PORT_FILE")"
 
-write_json "$BE_WORK/docs/generated/user-job-enums.json" 3 userjob
-commit_all "$BE_WORK" "backend v3 user-job-enums"
+write_json "$BE_WORK/docs/generated/vidsheet-operations-schema.json" 3 operations
+commit_all "$BE_WORK" "backend v3 vidsheet-operations-schema"
 git -C "$BE_WORK" push -q origin main
 be4_sha="$(git -C "$BE_WORK" rev-parse HEAD)"
 be4_sha8="${be4_sha:0:8}"
@@ -523,8 +518,8 @@ assert_not_contains "T7 token never printed on the live path" "$out" "$TOKEN_SEN
 # -----------------------------------------------------------------------------
 
 printf 'T8 red checks leave the PR open and the state unadvanced\n'
-write_json "$BE_WORK/docs/generated/user-job-enums.json" 4 userjob
-commit_all "$BE_WORK" "backend v4 user-job-enums"
+write_json "$BE_WORK/docs/generated/vidsheet-operations-schema.json" 4 operations
+commit_all "$BE_WORK" "backend v4 vidsheet-operations-schema"
 git -C "$BE_WORK" push -q origin main
 be5_sha="$(git -C "$BE_WORK" rev-parse HEAD)"
 be5_sha8="${be5_sha:0:8}"
@@ -567,8 +562,8 @@ assert_not_contains "T8 token never printed" "$out" "$TOKEN_SENTINEL"
 # -----------------------------------------------------------------------------
 
 printf 'T9 hard failure keeps the change queued\n'
-write_json "$BE_WORK/docs/generated/user-job-enums.json" 5 userjob
-commit_all "$BE_WORK" "backend v5 user-job-enums"
+write_json "$BE_WORK/docs/generated/vidsheet-operations-schema.json" 5 operations
+commit_all "$BE_WORK" "backend v5 vidsheet-operations-schema"
 git -C "$BE_WORK" push -q origin main
 rm -rf "$STATE_DIR/gen-agentic"
 state_before="$(state_sha)"
@@ -605,8 +600,8 @@ printf 'import pathlib\npathlib.Path("LAST_SCRIPT_RAN").write_text("x")\n' \
 commit_all "$MCP_WORK" "mcp fixture"
 git -C "$MCP_WORK" push -q origin main
 
-write_json "$BE_WORK/docs/generated/user-job-enums.json" 6 userjob
-commit_all "$BE_WORK" "backend v6 user-job-enums"
+write_json "$BE_WORK/docs/generated/vidsheet-operations-schema.json" 6 operations
+commit_all "$BE_WORK" "backend v6 vidsheet-operations-schema"
 git -C "$BE_WORK" push -q origin main
 rm -rf "$STATE_DIR/gen-mcp-server"
 rc=0
@@ -654,8 +649,8 @@ assert_equal "T10b no vendor script ran" "0" \
 # -----------------------------------------------------------------------------
 
 printf 'T11 pending checks are re-checked next tick\n'
-write_json "$BE_WORK/docs/generated/user-job-enums.json" 12 userjob
-commit_all "$BE_WORK" "backend v12 user-job-enums"
+write_json "$BE_WORK/docs/generated/vidsheet-operations-schema.json" 12 operations
+commit_all "$BE_WORK" "backend v12 vidsheet-operations-schema"
 git -C "$BE_WORK" push -q origin main
 be7_sha="$(git -C "$BE_WORK" rev-parse HEAD)"
 state_before="$(state_sha)"
@@ -696,8 +691,8 @@ assert_equal "T11 state advances after the merge" "$be7_sha" "$(state_sha)"
 # -----------------------------------------------------------------------------
 
 printf 'T12 a branch behind main is rebased and retried\n'
-write_json "$BE_WORK/docs/generated/user-job-enums.json" 13 userjob
-commit_all "$BE_WORK" "backend v13 user-job-enums"
+write_json "$BE_WORK/docs/generated/vidsheet-operations-schema.json" 13 operations
+commit_all "$BE_WORK" "backend v13 vidsheet-operations-schema"
 git -C "$BE_WORK" push -q origin main
 state_before="$(state_sha)"
 printf 'behind\n' >"$MOCK_MODE"
@@ -844,8 +839,8 @@ mcp_readme="$(git -C "$MCP_WORK" rev-parse HEAD)"
 
 # intent: backend work preserves its original consumers while docs read the
 # pinned MCP source too; simultaneous changes join into one docs plan.
-write_json "$BE_WORK/docs/generated/user-job-enums.json" 14 userjob
-commit_all "$BE_WORK" "backend v14 user-job-enums"
+write_json "$BE_WORK/docs/generated/vidsheet-operations-schema.json" 14 operations
+commit_all "$BE_WORK" "backend v14 vidsheet-operations-schema"
 git -C "$BE_WORK" push -q origin main
 be_combined="$(git -C "$BE_WORK" rev-parse HEAD)"
 docs_sync 1 "gen-agentic api-docs" || fail "R4 backend-only dry run succeeds"
@@ -945,6 +940,38 @@ assert_equal "R8 the green retry checkpoints the source" "$(git -C "$MCP_WORK" r
 assert_contains "R8 second worker cannot enter source work" "$(cat "$LIVE_OUT")" "another run holds"
 assert_not_contains "R8 token sentinel never reaches source-flow logs" "$(cat "$LIVE_OUT")$(cat "$MOCK_LOG")" "$TOKEN_SENTINEL"
 
+# R9 — api-docs whose sync-from-backend.mjs still requires retired config/creation_cards.yml
+# is cleanly skipped against a GEN-13591 DB-backed backend (catalogue-contract-shape.json)
+# so it does not stall the shared checkpoint; once migrated off that retired file, it resumes.
+printf 'R9 api-docs skips retired creation_cards.yml on GEN-13591 backend and resumes once migrated\n'
+cat >"$DOCS_WORK/scripts/sync-from-backend.mjs" <<'JS'
+// legacy checkout still requiring retired config/creation_cards.yml
+throw new Error("should have been skipped before invoking legacy sync-from-backend");
+JS
+commit_all "$DOCS_WORK" "legacy api-docs requiring config/creation_cards.yml"
+git -C "$DOCS_WORK" push -q origin main
+write_json "$BE_WORK/docs/generated/vidsheet-operations-schema.json" 15 operations
+commit_all "$BE_WORK" "backend v15 vidsheet-operations-schema"
+git -C "$BE_WORK" push -q origin main
+be15_sha="$(git -C "$BE_WORK" rev-parse HEAD)"
+rc=0
+docs_sync 0 "api-docs" || rc=$?
+out="$(cat "$LIVE_OUT")"
+assert_equal "R9 legacy api-docs run succeeds" "0" "$rc"
+assert_contains "R9 names the skip" "$out" "api-docs: skipped"
+assert_not_contains "R9 no regeneration error" "$out" "api-docs: ERROR"
+assert_equal "R9 checkpoints backend despite skip" "$be15_sha" "$(state_sha)"
+cp "$HERE/fixtures/api-docs-generator.mjs" "$DOCS_WORK/scripts/sync-from-backend.mjs"
+commit_all "$DOCS_WORK" "migrated api-docs drops config/creation_cards.yml"
+git -C "$DOCS_WORK" push -q origin main
+write_json "$BE_WORK/docs/generated/vidsheet-operations-schema.json" 16 operations
+commit_all "$BE_WORK" "backend v16 vidsheet-operations-schema"
+git -C "$BE_WORK" push -q origin main
+docs_sync 1 "api-docs" || fail "R9 migrated api-docs dry run succeeds"
+out="$(cat "$LIVE_OUT")"
+assert_equal "R9 migrated api-docs resumes planning" "1" "$(grep -c 'api-docs:.*DRY_RUN plan' "$LIVE_OUT" || true)"
+assert_not_contains "R9 migrated api-docs is not skipped" "$out" "api-docs: skipped"
+
 # -----------------------------------------------------------------------------
 # T14-T17 — superseded-PR cleanup, retry-on-red and rebase-conflict handling.
 # A fresh state dir and the mock's __reset control endpoint keep the open-PR set
@@ -991,8 +1018,8 @@ PY
 }
 
 printf 'T14 superseded PRs are closed after the newer PR merges\n'
-write_json "$BE_WORK/docs/generated/user-job-enums.json" 20 userjob
-commit_all "$BE_WORK" "backend v20 user-job-enums"
+write_json "$BE_WORK/docs/generated/vidsheet-operations-schema.json" 20 operations
+commit_all "$BE_WORK" "backend v20 vidsheet-operations-schema"
 git -C "$BE_WORK" push -q origin main
 beC_sha="$(git -C "$BE_WORK" rev-parse HEAD)"
 beC_sha8="${beC_sha:0:8}"
@@ -1032,8 +1059,8 @@ assert_equal "T15 the older PR is closed" "closed" "$(mock_closed 11)"
 assert_equal "T15 state advances after no diff" "$beC_sha" "$(clean_state_sha)"
 
 printf 'T16 a red check keeps the state and is retried\n'
-write_json "$BE_WORK/docs/generated/user-job-enums.json" 21 userjob
-commit_all "$BE_WORK" "backend v21 user-job-enums"
+write_json "$BE_WORK/docs/generated/vidsheet-operations-schema.json" 21 operations
+commit_all "$BE_WORK" "backend v21 vidsheet-operations-schema"
 git -C "$BE_WORK" push -q origin main
 beD_sha="$(git -C "$BE_WORK" rev-parse HEAD)"
 rm -rf "$CLEAN_STATE"; mkdir -p "$CLEAN_STATE"
@@ -1054,8 +1081,8 @@ assert_contains "T16 the next tick merges" "$out" "merged PR #1"
 assert_equal "T16 state advances after the merge" "$beD_sha" "$(clean_state_sha)"
 
 printf 'T17 a rebase conflict closes the PR and regenerates fresh next tick\n'
-write_json "$BE_WORK/docs/generated/user-job-enums.json" 22 userjob
-commit_all "$BE_WORK" "backend v22 user-job-enums"
+write_json "$BE_WORK/docs/generated/vidsheet-operations-schema.json" 22 operations
+commit_all "$BE_WORK" "backend v22 vidsheet-operations-schema"
 git -C "$BE_WORK" push -q origin main
 beE_sha="$(git -C "$BE_WORK" rev-parse HEAD)"
 beE_sha8="${beE_sha:0:8}"
