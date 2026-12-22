@@ -6,7 +6,7 @@ steps:
     image: python:3.13-slim
     commands:
       - apt-get update && apt-get install -y --no-install-recommends git
-      - pip install --disable-pip-version-check --no-cache-dir pytest
+      - pip install --disable-pip-version-check --no-cache-dir pytest pytest-xdist coverage
       - python ops/check_graph_engineering_skill.py
       - python ops/check-docs-accurate.py
       - python -m pytest ops/tests -q

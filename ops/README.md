@@ -9,6 +9,7 @@ happening**.
 | [`graphify/`](graphify) | A code graph that silently goes stale or fills with untracked scratch. A contaminated graph looks identical to a good one at the point of use. |
 | [`adoption/`](adoption) | Shipping a practice nobody adopts. A skill that fires constantly and one that has never fired look the same from the outside. |
 | [`contract-sync/`](contract-sync) | A backend contract change that reaches the consumers only when someone notices a red freshness gate. |
+| [`ci_coverage_map.py`](ci_coverage_map.py) | PR CI that silently runs the whole suite. Without a fresh nightly test map nothing fails; every PR just takes an hour. |
 | [`check-docs-accurate.py`](check-docs-accurate.py) | Documentation that describes code it no longer matches. |
 
 ## check-docs-accurate.py
@@ -47,6 +48,30 @@ Sabotage-checked: rotting a count, rotting a bare count, and rotting the total e
 is skipped, for prose that deliberately quotes a past wrong number to explain an incident.
 Verified by sabotage: a genuinely stale claim carrying that marker is NOT caught. It is an
 opt-out, not a nuance the checker can infer — which is why it has to be typed on purpose.
+
+## ci_coverage_map.py
+
+The one implementation of "run only the tests a change can reach" for the Python repositories. The nightly run records
+which test executed which function; a PR selects the tests that ran the functions it touches.
+
+A repository commits only `scripts/ci/coverage-map.json` and fetches this file at a pinned commit into `.ci-bin/`:
+
+```json
+{"package": "gen-mcp-server-coverage",
+ "sources": {"src/gen_mcp_server": "gen_mcp_server"},
+ "tests": ["tests", "contracts/tests"]}
+```
+
+```bash
+PYTHONPATH=.ci-bin python -m pytest -p ci_coverage_map ...   # nightly: record
+python .ci-bin/ci_coverage_map.py build .ci-coverage-shard.json.gz      # also after red tests
+python .ci-bin/ci_coverage_map.py publish .ci-coverage-shard.json.gz    # needs GITEA_PACKAGE_TOKEN
+python .ci-bin/ci_coverage_map.py fetch <shards>             # PR: newest complete map
+```
+
+A red nightly still publishes, because a failing test ran its code. A run reads only maps that began uploading at least
+three hours before it started, so all its shards see the same one. The nightly guard (gen-ops `train/nightly_guard.py`)
+restarts a killed nightly and reports a missing or old map.
 
 ## contract-sync/
 

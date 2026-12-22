@@ -25,6 +25,8 @@ graph-engineering-mcp = "graph_engineering.mcp.__main__:main"
 [project.optional-dependencies]
 dev = [
   "pytest>=8,<9",
+  "pytest-xdist>=3.6,<4",
+  "coverage>=7.6,<8",
   "ruff>=0.12,<1",
 ]
 

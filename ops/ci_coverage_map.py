@@ -1,0 +1,1353 @@
+"""Per-test coverage map for PR test selection, shared by every Python repo (R-CORE-CI-MAPPING-ALL-REPOS).
+
+Why: most modules reach a repo's core module through imports, so a static import graph selects nearly every test for
+any source change. The nightly run instead records which pytest nodes executed each function, and PR CI selects only
+the tests that ran the functions a diff touches.
+
+One owner (R-CORE one path per capability): this file is the only Python implementation. A repo fetches it at a pinned
+commit into .ci-bin/ (scripts/ci/ensure_fetch_pinned.sh or its raw-file fetch) and commits only its settings file,
+scripts/ci/coverage-map.json; repo differences go into `Settings`, never into a copy of this file.
+
+Contract:
+- Nightly: `PYTHONPATH=.ci-bin pytest -p ci_coverage_map`. Each test's setup/call runs under the coverage context
+  "<pytest nodeid>". Code run by session, module, class or package fixtures and at import time is recorded with no
+  test context and marked SHARED, because its effect reaches every test that uses the fixture or module. `build`
+  writes this shard's partial map, also when tests failed: a failing test still executed its code. `publish` uploads
+  it to the Gitea generic package GEN/<package>/<pipeline>/shard-<k>.json.gz with per-node setup, call and teardown
+  seconds for shard packing and slow-test reports.
+- PR: `fetch` downloads every shard of the newest complete nightly and merges them into .ci-coverage-map.json.
+  A missing or incomplete map fails with a typed error; selection never guesses.
+- Selection, per changed source file: changed lines map to the innermost enclosing function (by qualified name, so
+  line drift since the nightly does not matter). Declarations follow references to measured blocks or direct tests.
+  Executable import-time effects use static import edges. A function that existed at the map's commit but no test
+  executed selects nothing.
+"""
+
+from __future__ import annotations
+
+import ast
+import datetime as dt
+import functools
+import gzip
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import re
+import time
+import subprocess
+import sys
+import tempfile
+from typing import NamedTuple
+import urllib.error
+import urllib.request
+import zlib
+
+# Every caller runs from its repository root: this file lives in .ci-bin/, so its own location says nothing.
+REPO_ROOT = Path.cwd().resolve()
+SETTINGS_PATH = REPO_ROOT / "scripts/ci/coverage-map.json"
+MAP_PATH = REPO_ROOT / ".ci-coverage-map.json"
+SHARED = -1
+# Marks a module whose import-time state a change can alter; its own measured blocks stand for its behaviour.
+MODULE_STATE = "<module state>"
+SCHEMA_VERSION = 2
+FORGE = "https://git.gen.pro/api"
+# A run reads only maps whose first shard was uploaded this long before the run began. All shards of one run must read
+# the same map: if a nightly finished publishing between two shards' downloads, they would split different selections
+# and a selected test could belong to no shard.
+MAP_SETTLE_SECONDS = 3 * 3600
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+class CoverageMapError(ValueError):
+    """Typed refusal: the map is missing, incomplete or unreadable."""
+
+
+def _fail(code: str, detail: str) -> None:
+    raise CoverageMapError(f"{code}: {detail}")
+
+
+class Settings(NamedTuple):
+    """scripts/ci/coverage-map.json: everything that differs between repositories."""
+
+    package: str  # Gitea generic package under GEN, e.g. "gen-mcp-server-coverage"
+    sources: dict[str, str]  # source directory -> import name, e.g. {"src/gen_mcp_server": "gen_mcp_server"}
+    tests: tuple[str, ...]  # test roots, e.g. ("tests", "contracts/tests")
+
+    def source_module(self, rel: str) -> str | None:
+        """Import name of one measured source file, or None when the path is not measured source."""
+        for directory, module in self.sources.items():
+            if rel.startswith(directory + "/") and rel.endswith(".py"):
+                rest = rel[len(directory) + 1 : -3].replace("/", ".")
+                return f"{module}.{rest}".removesuffix(".__init__")
+        return None
+
+    def is_test(self, rel: str) -> bool:
+        return any(rel.startswith(root + "/") for root in self.tests)
+
+    @property
+    def package_url(self) -> str:
+        return f"{FORGE}/packages/GEN/generic/{self.package}"
+
+
+@functools.lru_cache(maxsize=1)
+def settings() -> Settings:
+    try:
+        value = json.loads(SETTINGS_PATH.read_text())
+    except FileNotFoundError:
+        _fail("CI_COVERAGE_SETTINGS_REQUIRED", str(SETTINGS_PATH))
+    except (OSError, ValueError):
+        _fail("CI_COVERAGE_SETTINGS_INVALID", str(SETTINGS_PATH))
+    if (
+        not isinstance(value, dict)
+        or value.keys() != {"package", "sources", "tests"}
+        or not isinstance(value["sources"], dict)
+        or not isinstance(value["tests"], list)
+        or not value["sources"]
+        or not value["tests"]
+        or not all(
+            isinstance(name, str) and re.fullmatch(r"[\w.-]+(/[\w.-]+)*", name) and ".." not in name
+            for name in [value["package"], *value["sources"], *value["sources"].values(), *value["tests"]]
+        )
+    ):
+        _fail("CI_COVERAGE_SETTINGS_INVALID", "expected package, sources {directory: module} and tests [directory]")
+    return Settings(value["package"], value["sources"], tuple(value["tests"]))
+
+
+# ---------------------------------------------------------------- functions
+
+
+@functools.lru_cache(maxsize=1024)
+def function_spans(source: str) -> list[tuple[int, int, str]]:
+    """Return each function's decorator-to-body span and qualified name."""
+    funcs: list[tuple[int, int, str]] = []
+
+    def visit(body: list[ast.stmt], prefix: str) -> None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                first = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+                name = prefix + node.name
+                funcs.append((first, node.end_lineno or node.lineno, name))
+                visit(node.body, f"{name}.<locals>.")
+            elif isinstance(node, ast.ClassDef):
+                visit(node.body, f"{prefix}{node.name}.")
+
+    visit(ast.parse(source).body, "")
+    return funcs
+
+
+def _innermost(funcs: list[tuple[int, int, str]], line: int) -> str | None:
+    best = None
+    for first, last, name in funcs:
+        if first <= line <= last and (best is None or first >= best[0]):
+            best = (first, name)
+    return best[1] if best else None
+
+
+class Selection(NamedTuple):
+    tests: set[str]
+    declarations: bool
+    shared_only: bool
+    static_paths: frozenset[str] = frozenset()
+
+
+def _load_names(node: ast.AST) -> set[str]:
+    return {
+        child.id
+        for child in ast.walk(node)
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load)
+    }
+
+
+def _literal_maps(tree: ast.Module) -> set[str]:
+    maps: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and (
+            isinstance(node.value, ast.Dict)
+            or isinstance(node.value, ast.Name)
+            and node.value.id in maps
+        ):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            maps.update(target.id for target in targets if isinstance(target, ast.Name))
+    return maps
+
+
+# Declarative syntax: importing the module defines a name and does nothing else, so a change here can reach a test only
+# through a reader of that name. Anything not listed can run code at import and keeps every importer. Extend these sets
+# only with constructs that have no effect beyond their own binding.
+_VALUE_CONSTRUCTORS = {
+    "re.compile",
+    "Field",
+    "ConfigDict",
+    "frozenset",
+    "MappingProxyType",
+    "TypeAdapter",
+    "set",
+    "tuple",
+    "dict",
+    "list",
+    "sorted",
+    "len",
+}
+_CLASS_DECORATORS = {"dataclass", "dataclasses.dataclass"}
+_FUNCTION_DECORATORS = {
+    "classmethod",
+    "staticmethod",
+    "property",
+    "field_validator",
+    "model_validator",
+    "field_serializer",
+    "model_serializer",
+    "contextmanager",
+    "asynccontextmanager",
+}
+# Schema and driver packages whose import publishes no state of ours.
+_DECLARATIVE_PACKAGES = {"pydantic", "asyncpg", "gen_contracts"}
+
+
+def _decorator_name(node: ast.expr) -> str:
+    return ast.unparse(node.func if isinstance(node, ast.Call) else node)
+
+
+def _plain_class(node: ast.ClassDef) -> bool:
+    return (
+        all(_decorator_name(d) in _CLASS_DECORATORS for d in node.decorator_list)
+        and not node.keywords
+        and not any(isinstance(base, ast.Call) for base in node.bases)
+    )
+
+
+def _assignment_calls(tree: ast.Module) -> set[tuple[str, str]]:
+    """Each module-level assignment's calls, by target, to recognise the ones a change left alone."""
+    return {
+        (target.id, ast.unparse(child))
+        for node in tree.body
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+        if isinstance(target, ast.Name)
+        for child in ast.walk(node.value)
+        if isinstance(child, ast.Call)
+    }
+
+
+def _assignment_names(
+    node: ast.Assign | ast.AnnAssign | ast.AugAssign,
+    literal_maps: set[str],
+    stable_calls: set[tuple[str, str]] = frozenset(),
+) -> set[str] | None:
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    # A literal unpack neither invokes a producer nor mutates a shared object.
+    if (
+        len(targets) == 1
+        and isinstance(targets[0], (ast.Tuple, ast.List))
+        and isinstance(node.value, (ast.Tuple, ast.List))
+        and len(targets[0].elts) == len(node.value.elts)
+    ):
+        targets = targets[0].elts
+    if any(not isinstance(target, ast.Name) for target in targets):
+        return None
+    # Known value constructors do not publish state at import. Reading an
+    # immutable map for a derived declaration is equally local to the binding.
+    for child in ast.walk(node.value) if node.value is not None else ():
+        if (
+            isinstance(child, ast.Call)
+            and ast.unparse(child.func) not in _VALUE_CONSTRUCTORS
+            # A method of a string literal ("a b".split()) reads nothing but the literal.
+            and not (
+                isinstance(child.func, ast.Attribute)
+                and isinstance(child.func.value, ast.Constant)
+            )
+            # The same call for the same name ran before the change too, so only the bound value differs.
+            and not all(
+                (target.id, ast.unparse(child)) in stable_calls for target in targets
+            )
+            and not (
+                isinstance(child.func, ast.Attribute)
+                and isinstance(child.func.value, ast.Name)
+                and child.func.value.id in literal_maps
+                and child.func.attr in {"items", "keys", "values"}
+                and not child.args
+                and not child.keywords
+            )
+        ):
+            return None
+        if isinstance(child, (ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
+            return None
+    return {target.id for target in targets}
+
+
+def _bound_names(source: str, statement: ast.stmt | None) -> set[str] | None:
+    """The names an assignment or a declarative class binds, or None when the statement can do anything else."""
+    if isinstance(statement, ast.ClassDef):
+        lines = set(range(statement.lineno, (statement.end_lineno or statement.lineno) + 1))
+        declarative = _plain_class(statement) and _declaration_lines(source, lines) is not None
+        return {statement.name} if declarative else None
+    if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+        return None
+    targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+    names = [
+        name
+        for target in targets
+        for name in (target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target])
+    ]
+    return {name.id for name in names} if all(isinstance(name, ast.Name) for name in names) else None
+
+
+def _import_sources(tree: ast.AST) -> set[str]:
+    return {
+        owner
+        for node in ast.walk(tree)
+        for owner in (
+            [alias.name for alias in node.names]
+            if isinstance(node, ast.Import)
+            else ["." * node.level + (node.module or "")]
+            if isinstance(node, ast.ImportFrom)
+            else []
+        )
+    }
+
+
+def _declaration_lines(
+    source: str,
+    lines: set[int],
+    stable_imports: set[str] | None = None,
+    stable_calls: set[tuple[str, str]] = frozenset(),
+) -> set[str] | None:
+    """Return touched bindings, or None for executable module/class statements."""
+    bindings: set[str] = set()
+    tree = _tree(source)
+    literal_maps = _literal_maps(tree)
+    loaded = _load_names(tree)
+
+    def visit(body: list[ast.stmt], prefix: str = "") -> bool:
+        for index, node in enumerate(body):
+            first = min(
+                [node.lineno, *(d.lineno for d in getattr(node, "decorator_list", []))]
+            )
+            touched = lines.intersection(range(first, (node.end_lineno or first) + 1))
+            if not touched:
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                body_line = node.body[0].lineno
+                if min(touched) < body_line or node.lineno == body_line:
+                    if any(
+                        _decorator_name(d) not in _FUNCTION_DECORATORS
+                        for d in node.decorator_list
+                    ) or any(
+                        isinstance(child, ast.Call)
+                        for expression in [node.args, node.returns]
+                        if expression is not None
+                        for child in ast.walk(expression)
+                    ):
+                        return False
+            elif isinstance(node, ast.ClassDef):
+                if min(touched) < node.body[0].lineno:
+                    if not _plain_class(node):
+                        return False
+                    bindings.add(prefix + node.name)
+                if not visit(node.body, f"{prefix}{node.name}."):
+                    return False
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                if any(alias.name == "*" for alias in node.names):
+                    return False
+                # Follow named local imports as bindings. Side-effect-only or
+                # unclassified third-party imports still own module initialization.
+                local = (
+                    isinstance(node, ast.ImportFrom)
+                    and node.level > 0
+                    and all(
+                        (alias.asname or alias.name) in loaded for alias in node.names
+                    )
+                )
+                if (
+                    stable_imports is not None
+                    and not local
+                    and any(
+                        owner not in stable_imports
+                        and owner.split(".")[0] not in sys.stdlib_module_names
+                        and owner.split(".")[0] not in _DECLARATIVE_PACKAGES
+                        for owner in _import_sources(node)
+                    )
+                ):
+                    return False
+                bindings.update(
+                    prefix + (alias.asname or alias.name.partition(".")[0])
+                    for alias in node.names
+                    if alias.lineno in touched
+                )
+            elif isinstance(node, ast.AugAssign):
+                # A constant assembled with += is still a declaration. A
+                # mutable target or an unknown operator can execute code.
+                if not (
+                    isinstance(node.target, ast.Name)
+                    and isinstance(node.op, (ast.Add, ast.BitOr))
+                    and any(
+                        isinstance(item, (ast.Assign, ast.AnnAssign))
+                        and node.target.id
+                        in (_assignment_names(item, literal_maps) or ())
+                        and isinstance(item.value, ast.Constant)
+                        and isinstance(item.value.value, (str, bytes, int))
+                        for item in body[:index]
+                    )
+                    and _assignment_names(node, literal_maps)
+                ):
+                    return False
+                bindings.add(prefix + node.target.id)
+            elif isinstance(node, ast.Assert):
+                # Schema consistency assertions consume the named declarations
+                # they check. Arbitrary calls in an assert are import effects.
+                names = _load_names(node.test)
+                if not (
+                    isinstance(node.test, ast.Compare)
+                    and node.test.ops
+                    and all(isinstance(op, ast.Eq) for op in node.test.ops)
+                    and "get_args" in names
+                ):
+                    return False
+                if any(
+                    isinstance(child, ast.Call)
+                    and ast.unparse(child.func)
+                    not in {"set", "get_args"}
+                    | {f"{name}.values" for name in literal_maps}
+                    for child in ast.walk(node.test)
+                ):
+                    return False
+                bindings.update(prefix + name for name in names - {"set", "get_args"})
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = _assignment_names(node, literal_maps, stable_calls)
+                if targets is None:
+                    return False
+                bindings.update(prefix + name for name in targets)
+            elif not (
+                index == 0
+                and isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                return False
+        return True
+
+    return bindings if visit(tree.body) else None
+
+
+def _readers(
+    ref: str,
+    rel: str,
+    bindings: set[str],
+    visited: set[tuple[str, frozenset[str]]] | None = None,
+) -> dict[str, set[str]] | None:
+    """Resolve declaration references to measured function blocks or direct tests."""
+    if visited is None:
+        visited = set()
+    key = (rel, frozenset(bindings))
+    if key in visited:
+        return {}
+    visited.add(key)
+    module = settings().source_module(rel)
+    if module is None:
+        _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{rel} is not a measured source")
+    source = _git("show", f"{ref}:{rel}")
+    if source is None:
+        _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{ref}:{rel}")
+    # Follow aliases and computed values as declarations themselves. Their
+    # readers, including import aliases in other files, own the original change.
+    derived = []
+    tree = _tree(source)
+    literal_maps = _literal_maps(tree)
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = (
+                _declaration_lines(source, {stmt.lineno})
+                if isinstance(stmt, ast.AugAssign)
+                else _assignment_names(stmt, literal_maps)
+            )
+            if targets:
+                derived.append(
+                    (targets, _load_names(stmt), stmt.lineno, stmt.end_lineno)
+                )
+        elif isinstance(stmt, ast.ClassDef) and _plain_class(stmt):
+            # The class name also owns declaration references inside its schema.
+            if (
+                _declaration_lines(
+                    source,
+                    set(range(stmt.lineno, (stmt.end_lineno or stmt.lineno) + 1)),
+                )
+                is not None
+            ):
+                # Method-body references lead to the measured method.
+                # Only references evaluated when defining a class bind the class.
+                refs = set().union(
+                    *(
+                        _load_names(part)
+                        for part in [*stmt.bases, *stmt.body]
+                        if not isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    )
+                )
+                derived.append(({stmt.name}, refs, stmt.lineno, stmt.end_lineno))
+    bindings = set(bindings)
+    while True:
+        additional = {
+            name
+            for targets, refs, _, _ in derived
+            if bindings & refs
+            for name in targets
+        }
+        if additional <= bindings:
+            break
+        bindings.update(additional)
+    names = {name.rsplit(".", 1)[-1] for name in bindings}
+    result = subprocess.run(
+        [
+            "git",
+            "grep",
+            "-l",
+            "-z",
+            "-w",
+            "-F",
+            *(arg for name in sorted(names) for arg in ("-e", name)),
+            ref,
+            "--",
+            *settings().sources,
+            *settings().tests,
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode not in (0, 1):
+        _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{ref}:{rel}")
+    readers: dict[str, set[str]] = {}
+    for match in result.stdout.split("\0"):
+        if not match:
+            continue
+        path = match.removeprefix(f"{ref}:")
+        if not path.endswith(".py"):
+            continue
+        source = _git("show", f"{ref}:{path}")
+        if source is None:
+            _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{ref}:{path}")
+        tree = _tree(source)
+        aliases = (
+            {name: name for name in bindings if "." not in name} if path == rel else {}
+        )
+        consumer = settings().source_module(path) or path.removesuffix(".py").replace(
+            "/", "."
+        ).removesuffix(".__init__")
+        package = (
+            consumer
+            if path.endswith("/__init__.py")
+            else consumer.rpartition(".")[0]
+        )
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == module:
+                        aliases[alias.asname or alias.name] = ""
+            elif isinstance(node, ast.ImportFrom):
+                parts = package.split(".")
+                if node.level:
+                    owner = ".".join(
+                        parts[: len(parts) - node.level + 1]
+                        + ([node.module] if node.module else [])
+                    )
+                else:
+                    owner = node.module
+                for alias in node.names:
+                    if owner == module and alias.name in {
+                        name.split(".", 1)[0] for name in bindings
+                    }:
+                        aliases[alias.asname or alias.name] = alias.name
+                    if f"{owner}.{alias.name}" == module:
+                        aliases[alias.asname or alias.name] = ""
+        spans = function_spans(source)
+        top = {
+            line: stmt
+            for stmt in tree.body
+            for line in range(stmt.lineno, (stmt.end_lineno or stmt.lineno) + 1)
+        }
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(
+                node.ctx, ast.Load
+            ):
+                continue
+            parts = []
+            root = node
+            while isinstance(root, ast.Attribute):
+                parts.append(root.attr)
+                root = root.value
+            parts.reverse()
+            name = (
+                ".".join(filter(None, (aliases[root.id], *parts)))
+                if isinstance(root, ast.Name) and root.id in aliases
+                else ""
+            )
+            if isinstance(root, ast.Name) and module in aliases:
+                dotted = ".".join((root.id, *parts))
+                if dotted.startswith(module + "."):
+                    name = dotted.removeprefix(module + ".")
+            # Instance member references need no module import at the call site.
+            member = isinstance(node, ast.Attribute) and any(
+                "." in binding and binding.rsplit(".", 1)[1] == node.attr
+                for binding in bindings
+            )
+            if name not in bindings and not member:
+                continue
+            if settings().is_test(path):
+                # Test-only helpers are followed to their test importers by the
+                # same static graph used for newly added production modules.
+                readers.setdefault(path, set())
+                continue
+            block = _innermost(spans, node.lineno)
+            if block is None:
+                if path == rel and any(
+                    targets <= bindings and first <= node.lineno <= last
+                    for targets, _, first, last in derived
+                ):
+                    continue
+                statement = top.get(node.lineno)
+                if isinstance(
+                    statement, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Assert)
+                ):
+                    linked = _declaration_lines(source, {node.lineno})
+                    if linked is not None:
+                        if not isinstance(statement, ast.Assert):
+                            consumers = _readers(ref, path, linked, visited)
+                            if consumers is None:
+                                return None
+                            for target, read_blocks in consumers.items():
+                                readers.setdefault(target, set()).update(read_blocks)
+                        continue
+                # An unchanged assignment or class computes its value from this binding while its module loads. It ran
+                # before the change too, so what can differ is the value it binds: every reader of those names in any
+                # module, plus the tests that run or read this module. A statement that binds no plain name (a bare
+                # call, an item or attribute write, +=) can change another module's state, so it keeps every importer.
+                bound = _bound_names(source, statement)
+                if bound is None:
+                    return None
+                if settings().source_module(path) is None:
+                    _fail(
+                        "CI_COVERAGE_UNMAPPED_DECLARATION",
+                        f"{ref}:{path}:{node.lineno}",
+                    )
+                consumers = _readers(ref, path, bound, visited)
+                if consumers is None:
+                    return None
+                for target, read_blocks in consumers.items():
+                    readers.setdefault(target, set()).update(read_blocks)
+                readers.setdefault(path, set()).add(MODULE_STATE)
+                continue
+            if settings().source_module(path) is None:
+                _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{ref}:{path}:{block}")
+            readers.setdefault(path, set()).add(block)
+    return readers
+
+
+# ---------------------------------------------------------------- nightly side
+
+
+def _rel_source(path: str) -> str | None:
+    """A measured file's repository path: run from the checkout, or from its installed copy in site-packages."""
+    if not path.endswith(".py"):
+        return None
+    for directory, module in settings().sources.items():
+        for root in (f"{REPO_ROOT}/{directory}/", f"/site-packages/{module.replace('.', '/')}/"):
+            _, found, rest = path.partition(root)
+            if found:
+                return f"{directory}/{rest}"
+    return None
+
+
+def _header_lines(source: str) -> set[int]:
+    """Decorator and def lines of every function: they run once at import, outside any test."""
+    lines: set[int] = set()
+    for node in ast.walk(_tree(source)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+            lines.update(range(first, node.body[0].lineno))
+    return lines
+
+
+def _nodeid(value: object) -> bool:
+    if not isinstance(value, str) or any(char in value for char in "\r\n\0"):
+        return False
+    path, sep, node = value.partition("::")
+    return bool(
+        sep
+        and node
+        and settings().is_test(path)
+        and path.endswith(".py")
+        and all(part not in {"", ".", ".."} for part in path.split("/"))
+    )
+
+
+def _validate_durations(value: object) -> None:
+    if not isinstance(value, dict) or any(
+        not _nodeid(node)
+        or not isinstance(parts, list)
+        or len(parts) != 3
+        or any(
+            type(seconds) not in (int, float)
+            or not math.isfinite(seconds)
+            or seconds < 0
+            for seconds in parts
+        )
+        for node, parts in value.items()
+    ):
+        _fail(
+            "CI_COVERAGE_NODE_DURATIONS_INVALID",
+            "expected nodeid -> [setup, call, teardown]",
+        )
+
+
+def build_partial(data_files: list[Path], root: Path = REPO_ROOT) -> dict:
+    """Merge coverage data files into {file: {qualname: [pytest nodeids or SHARED]}}."""
+    from coverage import CoverageData
+
+    hits: dict[str, dict[str, set]] = {}
+    spans: dict[str, list] = {}
+    headers: dict[str, set[int]] = {}
+    for data_file in data_files:
+        data = CoverageData(basename=str(data_file))
+        data.read()
+        for context in data.measured_contexts():
+            if context and not _nodeid(context):
+                _fail("CI_COVERAGE_NODE_CONTEXT_REQUIRED", repr(context))
+        for measured in data.measured_files():
+            rel = _rel_source(measured)
+            if rel is None or not (root / rel).is_file():
+                continue
+            if rel not in spans:
+                text = (root / rel).read_text(encoding="utf-8")
+                spans[rel] = function_spans(text)
+                headers[rel] = _header_lines(text)
+            per_file = hits.setdefault(rel, {})
+            for line, contexts in data.contexts_by_lineno(measured).items():
+                # A def line executes at import with no test context; counting it marked every imported
+                # function SHARED (89% of the map), so every PR fell back to the full import graph.
+                # Only body lines say which tests run a function.
+                if line in headers[rel]:
+                    continue
+                name = _innermost(spans[rel], line)
+                if name is None:
+                    continue
+                per_file.setdefault(name, set()).update(
+                    context if context else SHARED for context in contexts
+                )
+    return {
+        rel: {name: sorted(owners, key=str) for name, owners in sorted(funcs.items())}
+        for rel, funcs in sorted(hits.items())
+    }
+
+
+def merge_partials(
+    partials: list[dict], source_commit: str, pipeline: int, node_durations: dict
+) -> dict:
+    files: dict[str, dict[str, set]] = {}
+    for partial in partials:
+        for rel, funcs in partial.items():
+            for name, owners in funcs.items():
+                files.setdefault(rel, {}).setdefault(name, set()).update(owners)
+    tests = sorted(
+        {o for f in files.values() for s in f.values() for o in s if o != SHARED}
+    )
+    index = {t: i for i, t in enumerate(tests)}
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "node_durations": node_durations,
+        "source_commit": source_commit,
+        "pipeline_number": pipeline,
+        "tests": tests,
+        "files": {
+            rel: {
+                name: sorted(SHARED if o == SHARED else index[o] for o in owners)
+                for name, owners in funcs.items()
+            }
+            for rel, funcs in files.items()
+        },
+    }
+
+
+# pytest plugin: active only when loaded with -p ci_coverage_map. The CLI
+# below runs before pytest is installed, so pytest is imported only here.
+_cov = None
+
+
+def _test_context(item) -> str:
+    return item.nodeid
+
+
+def pytest_configure(config):
+    global _cov
+    import coverage
+    import pytest
+
+    worker = getattr(config, "workerinput", {}).get("workerid", "main")
+    out = Path(os.environ.get("CI_COVERAGE_DIR", REPO_ROOT / ".ci-coverage"))
+    out.mkdir(parents=True, exist_ok=True)
+    # sys.monitoring cores record only the first context per line; per-test maps need ctrace.
+    os.environ.setdefault("COVERAGE_CORE", "ctrace")
+    cov = coverage.Coverage(
+        data_file=str(out / f".coverage.{worker}.{os.getpid()}"),
+        source=[str(REPO_ROOT / directory) for directory in settings().sources],
+        source_pkgs=list(settings().sources.values()),
+        config_file=False,
+    )
+    cov.start()
+    _cov = cov
+
+    class Contexts:
+        # The xdist controller receives every worker report. Store each phase
+        # once, separately from the line data, so fixture cost is observable.
+        durations = {}
+        seen = set()
+
+        def pytest_runtest_logreport(self, report):
+            identity = report.nodeid, report.when
+            if hasattr(config, "workerinput") or identity in self.seen:
+                return
+            self.seen.add(identity)
+            phases = self.durations.setdefault(report.nodeid, [0.0, 0.0, 0.0])
+            phases[("setup", "call", "teardown").index(report.when)] = report.duration
+
+        def pytest_sessionfinish(self, session):
+            if not hasattr(config, "workerinput"):
+                (out / f"node-timings.{os.getpid()}.json").write_text(
+                    json.dumps(self.durations, allow_nan=False)
+                )
+
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_setup(self, item):
+            cov.switch_context(_test_context(item))
+            yield
+
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_teardown(self, item):
+            yield
+            # Wider-scoped fixture teardown after this test is shared work.
+            cov.switch_context("")
+
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_fixture_setup(self, fixturedef, request):
+            if fixturedef.scope == "function":
+                yield
+                return
+            # Session/module/class/package fixtures serve many tests: record as shared.
+            cov.switch_context("")
+            yield
+            item = getattr(request, "_pyfuncitem", None)
+            if item is not None:
+                cov.switch_context(_test_context(item))
+
+    config.pluginmanager.register(Contexts(), "ci-coverage-contexts")
+
+
+def pytest_unconfigure(config):
+    if _cov is not None:
+        _cov.stop()
+        _cov.save()
+
+
+# ---------------------------------------------------------------- PR side
+
+
+def _token() -> str:
+    # The map lives in the forge package registry, so a package-read token is used when present; the shared git
+    # read token can lack package scope (the release train's push got HTTP 403 with it).
+    token = os.environ.get("GITEA_PACKAGE_TOKEN") or os.environ.get(
+        "GEN_GITEA_READ_TOKEN"
+    )
+    if not token:
+        _fail(
+            "CI_COVERAGE_TOKEN_REQUIRED", "GITEA_PACKAGE_TOKEN or GEN_GITEA_READ_TOKEN"
+        )
+    return token
+
+
+def _get(url: str) -> bytes:
+    request = urllib.request.Request(
+        url,
+        headers={"Authorization": f"token {_token()}", "User-Agent": "gen-ci"},
+    )
+    # Every PR shard downloads all map shards from the forge package registry, so one gateway 504 or a cut
+    # connection failed the whole PR run with no test executed. The same request is repeated a bounded three
+    # times on a server error or a broken transfer; a 4xx answer is the registry's real reply and fails at once.
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500 or attempt == 2:
+                raise
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            http.client.IncompleteRead,
+            ConnectionError,
+        ):
+            if attempt == 2:
+                raise
+        time.sleep(2 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
+def _created(stamp: str) -> float:
+    return dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+
+def fetch(shards: int, target: Path = MAP_PATH) -> dict:
+    """Merge the newest nightly whose every shard published, into `target`."""
+    if shards < 1:
+        _fail("CI_COVERAGE_MAP_INVALID", f"shards={shards}")
+    # Outside CI there is one reader, and its run begins now.
+    started = float(os.environ.get("CI_PIPELINE_CREATED") or time.time())
+    try:
+        versions = json.loads(
+            _get(f"{FORGE}/v1/packages/GEN?type=generic&q={settings().package}&limit=50")
+        )
+        pipelines = sorted(
+            {
+                int(v["version"])
+                for v in versions
+                if v["name"] == settings().package
+                and _created(v["created_at"]) <= started - MAP_SETTLE_SECONDS
+            },
+            reverse=True,
+        )
+    except CoverageMapError:
+        raise
+    except (OSError, http.client.HTTPException) as exc:
+        _fail("CI_COVERAGE_MAP_UNAVAILABLE", f"package list: {exc}")
+    except (KeyError, TypeError, ValueError):
+        _fail("CI_COVERAGE_MAP_INVALID", "package list")
+    for pipeline in pipelines:
+        partials, commit, durations = [], None, {}
+        expected_shards: int | None = None
+        stamped_mode: bool | None = None
+        k = 1
+        try:
+            while True:
+                record = json.loads(
+                    gzip.decompress(_get(f"{settings().package_url}/{pipeline}/shard-{k}.json.gz"))
+                )
+                # An uploaded file counts only for the shard named inside its receipt.
+                if record["shard"] != k:
+                    _fail(
+                        "CI_COVERAGE_MAP_INCOMPLETE", f"pipeline {pipeline} shard {k}"
+                    )
+                commit = commit or record["source_commit"]
+                if record["source_commit"] != commit:
+                    _fail(
+                        "CI_COVERAGE_MAP_INCOMPLETE",
+                        f"pipeline {pipeline} mixes commits",
+                    )
+                if record.get("schema_version") != SCHEMA_VERSION:
+                    _fail(
+                        "CI_COVERAGE_NODE_MAP_REQUIRED",
+                        f"pipeline {pipeline}; run the node-map nightly",
+                    )
+                # Shard 1 stamps explicit shard_count so shard
+                # count transitions (e.g. 16 -> 8) never drop or 404 across nightlies.
+                # Only pre-stamp schema_version==2 artifacts without shard_count use the
+                # caller-supplied legacy shard count (`shards`).
+                has_count = "shard_count" in record
+                if has_count:
+                    rec_count = record["shard_count"]
+                    if (
+                        not isinstance(rec_count, int)
+                        or isinstance(rec_count, bool)
+                        or rec_count < 1
+                    ):
+                        _fail(
+                            "CI_COVERAGE_MAP_INVALID",
+                            f"pipeline {pipeline} shard {k} invalid shard_count",
+                        )
+                if k == 1:
+                    stamped_mode = has_count
+                    expected_shards = record["shard_count"] if has_count else shards
+                else:
+                    if has_count != stamped_mode:
+                        _fail(
+                            "CI_COVERAGE_MAP_INCOMPLETE",
+                            f"pipeline {pipeline} shard {k} mixed shard_count stamping",
+                        )
+                    if stamped_mode and record["shard_count"] != expected_shards:
+                        _fail(
+                            "CI_COVERAGE_MAP_INCOMPLETE",
+                            f"pipeline {pipeline} shard {k} shard_count mismatch",
+                        )
+                _validate_durations(record.get("node_durations"))
+                if durations.keys() & record["node_durations"].keys():
+                    _fail(
+                        "CI_COVERAGE_NODE_DUPLICATE", f"pipeline {pipeline} shard {k}"
+                    )
+                durations.update(record["node_durations"])
+                _validate_blocks(record.get("files"), _nodeid)
+                partials.append(record["files"])
+                if k >= expected_shards:
+                    break
+                k += 1
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue  # that nightly did not finish publishing; try the one before.
+            _fail(
+                "CI_COVERAGE_MAP_UNAVAILABLE", f"pipeline {pipeline} shard {k}: {exc}"
+            )
+        except CoverageMapError:
+            raise
+        except (
+            gzip.BadGzipFile,
+            EOFError,
+            KeyError,
+            TypeError,
+            ValueError,
+            zlib.error,
+        ):
+            _fail("CI_COVERAGE_MAP_INVALID", f"pipeline {pipeline} shard {k}")
+        except (OSError, http.client.HTTPException) as exc:
+            _fail(
+                "CI_COVERAGE_MAP_UNAVAILABLE", f"pipeline {pipeline} shard {k}: {exc}"
+            )
+        merged = merge_partials(partials, commit, pipeline, durations)
+        # A concurrent hook can read only a complete map, even if a writer stops.
+        try:
+            with tempfile.TemporaryDirectory(dir=target.parent) as directory:
+                pending = Path(directory) / target.name
+                pending.write_text(json.dumps(merged, separators=(",", ":")))
+                pending.replace(target)
+        except OSError as exc:
+            _fail("CI_COVERAGE_MAP_WRITE_FAILED", f"{target.name}: {exc}")
+        return merged
+    _fail(
+        "CI_COVERAGE_MAP_UNAVAILABLE", "no complete nightly coverage map is published"
+    )
+
+
+def publish(path: Path, pipeline: int, shard: int) -> None:
+    token = os.environ.get("GITEA_PACKAGE_TOKEN") or _fail(
+        "CI_COVERAGE_TOKEN_REQUIRED", "GITEA_PACKAGE_TOKEN"
+    )
+    request = urllib.request.Request(
+        f"{settings().package_url}/{pipeline}/shard-{shard}.json.gz",
+        data=path.read_bytes(),
+        method="PUT",
+        # urllib sends a form Content-Type on a body without one, and Gitea's generic
+        # registry then parses the upload as multipart and fails with HTTP 500.
+        headers={
+            "Authorization": f"token {token}",
+            "User-Agent": "gen-ci",
+            "Content-Type": "application/octet-stream",
+        },
+    )
+    urllib.request.urlopen(request, timeout=120).close()
+
+
+def _validate_blocks(files: object, is_owner) -> None:
+    if not isinstance(files, dict) or any(
+        not isinstance(rel, str)
+        or settings().source_module(rel) is None
+        or not isinstance(blocks, dict)
+        or any(
+            not isinstance(block, str)
+            or not isinstance(owners, list)
+            or any(owner != SHARED and not is_owner(owner) for owner in owners)
+            for block, owners in blocks.items()
+        )
+        for rel, blocks in files.items()
+    ):
+        _fail("CI_COVERAGE_MAP_INVALID", "function owners")
+
+
+def load(path: Path = MAP_PATH) -> dict:
+    if not path.is_file():
+        _fail("CI_COVERAGE_MAP_REQUIRED", str(path.name))
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        _fail("CI_COVERAGE_MAP_INVALID", str(path.name))
+    if not isinstance(value, dict):
+        _fail("CI_COVERAGE_MAP_INVALID", str(path.name))
+    if value.get("schema_version") != SCHEMA_VERSION:
+        _fail("CI_COVERAGE_NODE_MAP_REQUIRED", f"{path.name}; run the node-map nightly")
+    if (
+        not isinstance(value.get("source_commit"), str)
+        or not re.fullmatch(r"[0-9a-f]{40}", value["source_commit"])
+        or not isinstance(value.get("tests"), list)
+        or not all(_nodeid(node) for node in value["tests"])
+    ):
+        _fail("CI_COVERAGE_MAP_INVALID", str(path.name))
+    _validate_durations(value.get("node_durations"))
+    _validate_blocks(
+        value.get("files"),
+        lambda index: type(index) is int and 0 <= index < len(value["tests"]),
+    )
+    return value
+
+
+_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}:")
+_git_answers: dict[tuple[Path, tuple[str, ...]], str] = {}
+
+
+def _git(*args: str) -> str | None:
+    # One file at one full commit id never changes, and one selection asks for the same file hundreds of times. Every
+    # other question (diffs, merge bases, moving refs) and every failure (an object not fetched yet) is asked again.
+    key = (REPO_ROOT, args)
+    fixed = len(args) == 2 and args[0] == "show" and bool(_FULL_SHA_RE.match(args[1]))
+    if fixed and key in _git_answers:
+        return _git_answers[key]
+    result = subprocess.run(
+        ["git", *args], cwd=REPO_ROOT, text=True, capture_output=True, timeout=60
+    )
+    if result.returncode != 0:
+        return None
+    if fixed:
+        _git_answers[key] = result.stdout
+    return result.stdout
+
+
+@functools.lru_cache(maxsize=1024)
+def _tree(source: str) -> ast.Module:
+    """The parsed source; selection only reads it, so one tree serves every question about that text."""
+    return ast.parse(source)
+
+
+def changed_lines(base: str, head: str, rel: str) -> tuple[set[int], set[int]]:
+    """(base lines removed or changed, head lines added or changed) for one file."""
+    diff = _git("diff", "-U0", "--no-color", base, head, "--", rel)
+    if diff is None:
+        _fail("CI_COVERAGE_DIFF_UNAVAILABLE", f"{base}..{head}:{rel}")
+    old: set[int] = set()
+    new: set[int] = set()
+    for line in diff.splitlines():
+        match = _HUNK_RE.match(line)
+        if match:
+            o_start, o_count = int(match[1]), int(match[2] or 1)
+            n_start, n_count = int(match[3]), int(match[4] or 1)
+            old.update(range(o_start, o_start + o_count))
+            new.update(range(n_start, n_start + n_count))
+    return old, new
+
+
+def select(cov_map: dict, rel: str, base: str, head: str) -> Selection | None:
+    """Select measured blocks; None explicitly marks an import-time effect."""
+    snapshots = [_git("show", f"{ref}:{rel}") for ref in (base, head)]
+    old, new = changed_lines(base, head, rel)
+    functions = [
+        {name for _, _, name in function_spans(source)} if source is not None else set()
+        for source in snapshots
+    ]
+    stable_imports = (
+        _import_sources(_tree(snapshots[0])) & _import_sources(_tree(snapshots[1]))
+        if snapshots[0] is not None and snapshots[1] is not None
+        else set()
+    )
+    stable_calls = (
+        _assignment_calls(_tree(snapshots[0])) & _assignment_calls(_tree(snapshots[1]))
+        if snapshots[0] is not None and snapshots[1] is not None
+        else set()
+    )
+    changed: dict[str, set[str]] = {rel: set()}
+    static_paths: set[str] = set()
+    declarations = False
+    for ref, source, lines, names, other in (
+        (base, snapshots[0], old, functions[0], functions[1]),
+        (head, snapshots[1], new, functions[1], functions[0]),
+    ):
+        if source is None:
+            continue
+        spans = function_spans(source)
+        touched = {
+            name for line in lines if (name := _innermost(spans, line)) is not None
+        }
+        changed[rel].update(touched if ref == base else touched & other)
+        bindings = _declaration_lines(source, lines, stable_imports, stable_calls)
+        if bindings is None:
+            return None
+        bindings.update(name for name in touched - other if ".<locals>." not in name)
+        # References to a new class already cover its fields and methods. Do
+        # not match an unrelated class's identically named instance members.
+        bindings = {
+            name
+            for name in bindings
+            if "." not in name or name.split(".", 1)[0] not in bindings
+        }
+        if bindings:
+            declarations = True
+            consumers = _readers(ref, rel, bindings)
+            if consumers is None:
+                return None
+            for path, blocks in consumers.items():
+                changed.setdefault(path, set()).update(blocks)
+            if (
+                not consumers
+                and ref == head
+                and bindings & (functions[1] - functions[0])
+            ):
+                static_paths.add(rel)
+
+    tests: set[str] = set()
+    shared_only = False
+    seen: set[tuple[str, str]] = set()
+    pending = list(changed.items())
+    while pending:
+        path, blocks = pending.pop()
+        if settings().is_test(path):
+            if Path(path).name.startswith("test_"):
+                tests.add(path)
+            else:
+                static_paths.add(path)
+            continue
+        for name in blocks:
+            if (path, name) in seen:
+                continue
+            seen.add((path, name))
+            if name == MODULE_STATE:
+                static_paths.add(path)
+                pending.append((path, set(cov_map["files"].get(path, {}))))
+                continue
+            entry = cov_map["files"].get(path, {}).get(name, [])
+            measured = {cov_map["tests"][i] for i in entry if i != SHARED}
+            tests.update(measured)
+            shared_only |= SHARED in entry and not measured
+            if entry:
+                continue
+            # A valid diff can name functions added since the nightly, and an
+            # old replay can name functions retired since then. Follow the
+            # name in the two diff trees before asking for module importers.
+            map_source = _git("show", f"{cov_map['source_commit']}:{path}")
+            known_block = map_source is not None and name in {
+                n for _, _, n in function_spans(map_source)
+            }
+            readers_found = False
+            for ref in (base, head):
+                if _git("show", f"{ref}:{path}") is None:
+                    continue
+                readers = _readers(ref, path, {name})
+                if readers is None:
+                    static_paths.add(path)
+                    readers_found = True
+                elif readers:
+                    pending.extend(readers.items())
+                    readers_found = True
+            if not readers_found and not known_block:
+                static_paths.add(path)
+    tests = _reconcile_nodes(tests, cov_map["source_commit"], head)
+    return Selection(tests, declarations, shared_only, frozenset(static_paths))
+
+
+def _defined_test_targets(source: str) -> set[str]:
+    targets: set[str] = set()
+    for node in _tree(source).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            targets.add(node.name)
+        elif isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    targets.add(f"{node.name}::{child.name}")
+    return targets
+
+
+def _reconcile_nodes(tests: set[str], source_commit: str, head: str) -> set[str]:
+    """Reconcile stale nightly node IDs against test files changed since source_commit."""
+    # R-CORE-CI-MAPPING-ALL-REPOS: when main deletes or re-parametrizes a test after the
+    # last nightly coverage map, reconcile stale node IDs against the current test AST so
+    # PR shards never fail pytest collection with 'ERROR: not found' (and widen modified
+    # parametrized tests to their function node so all current variants run).
+    changed_raw = _git("diff", "--name-only", source_commit, head, "--", *settings().tests)
+    if not changed_raw:
+        return tests
+    changed_files = set(changed_raw.splitlines())
+    if not changed_files:
+        return tests
+    ast_cache: dict[str, set[str] | None] = {}
+    reconciled: set[str] = set()
+    for node in tests:
+        if "::" not in node:
+            reconciled.add(node)
+            continue
+        rel_test, item = node.split("::", 1)
+        if rel_test not in changed_files:
+            reconciled.add(node)
+            continue
+        if rel_test not in ast_cache:
+            src = _git("show", f"{head}:{rel_test}")
+            ast_cache[rel_test] = (
+                _defined_test_targets(src) if src is not None else None
+            )
+        targets = ast_cache[rel_test]
+        if targets is None:
+            continue
+        base_item = item.split("[", 1)[0]
+        if base_item not in targets:
+            continue
+        # Emit the test file path (never an unmeasured function nodeid) when a
+        # parametrized test file changed since the nightly, so sharding uses the
+        # recorded file duration and executes every current parameter variant.
+        reconciled.add(rel_test if "[" in item else node)
+    return reconciled
+
+
+def main(argv: list[str]) -> int:
+    command = argv[0] if argv else ""
+    if command == "build":
+        # build <out.json.gz>: this shard's partial map from .ci-coverage/.coverage.*
+        out = Path(argv[1])
+        directory = Path(os.environ.get("CI_COVERAGE_DIR", REPO_ROOT / ".ci-coverage"))
+        files = sorted(directory.glob(".coverage.*"))
+        if not files:
+            _fail("CI_COVERAGE_DATA_MISSING", ".ci-coverage")
+        commit = os.environ["CI_COMMIT_SHA"]
+        shard = int(os.environ["CI_TEST_SHARD_INDEX"])
+        shard_count = int(os.environ["CI_TEST_SHARD_COUNT"])
+        if shard_count < 1 or not (1 <= shard <= shard_count):
+            _fail(
+                "CI_COVERAGE_MAP_INVALID",
+                f"invalid shard {shard}/{shard_count}",
+            )
+        reports = sorted(directory.glob("node-timings.*.json"))
+        if not reports:
+            _fail("CI_COVERAGE_NODE_DURATIONS_REQUIRED", str(directory))
+        durations = {}
+        for report in reports:
+            observed = json.loads(report.read_text())
+            _validate_durations(observed)
+            for node, parts in observed.items():
+                # An alone retry can exercise new paths. Keep one conservative
+                # duration per phase rather than charging the test twice.
+                previous = durations.get(node, parts)
+                durations[node] = [
+                    max(a, b) for a, b in zip(previous, parts, strict=True)
+                ]
+        record = {
+            "schema_version": SCHEMA_VERSION,
+            "node_durations": durations,
+            "source_commit": commit,
+            "shard": shard,
+            "shard_count": shard_count,
+            "files": build_partial(files, REPO_ROOT),
+        }
+        out.write_bytes(gzip.compress(json.dumps(record).encode()))
+        return 0
+    if command == "publish":
+        path = Path(argv[1])
+        if not path.is_file():
+            _fail("CI_COVERAGE_SHARD_REQUIRED", str(path.name))
+        shard = json.loads(gzip.decompress(path.read_bytes()))["shard"]
+        publish(path, int(os.environ["CI_PIPELINE_NUMBER"]), shard)
+        return 0
+    if command == "fetch":
+        merged = fetch(int(argv[1]))
+        print(
+            f"[ci-coverage] pipeline={merged['pipeline_number']} commit={merged['source_commit']} files={len(merged['files'])} tests={len(merged['tests'])}",
+            file=sys.stderr,
+        )
+        return 0
+    print(
+        "usage: ci_coverage_map.py build OUT | publish OUT | fetch SHARDS", file=sys.stderr
+    )
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
