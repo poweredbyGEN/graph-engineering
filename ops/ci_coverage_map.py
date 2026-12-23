@@ -121,7 +121,7 @@ def settings() -> Settings:
 # ---------------------------------------------------------------- functions
 
 
-@functools.lru_cache(maxsize=1024)
+@functools.lru_cache(maxsize=4096)
 def function_spans(source: str) -> list[tuple[int, int, str]]:
     """Return each function's decorator-to-body span and qualified name."""
     funcs: list[tuple[int, int, str]] = []
@@ -136,7 +136,7 @@ def function_spans(source: str) -> list[tuple[int, int, str]]:
             elif isinstance(node, ast.ClassDef):
                 visit(node.body, f"{prefix}{node.name}.")
 
-    visit(ast.parse(source).body, "")
+    visit(_tree(source).body, "")
     return funcs
 
 
@@ -431,6 +431,38 @@ def _declaration_lines(
     return bindings if visit(tree.body) else None
 
 
+class _Reads(NamedTuple):
+    """What one file imports and loads, in source-tree order, so that every question about the file walks it once."""
+
+    imports: list[ast.Import | ast.ImportFrom]
+    # Position in the walk, the loading node, the name it starts from (None for a call result) and its attributes.
+    by_root: dict[str, list[tuple[int, ast.expr, str | None, list[str]]]]
+    by_member: dict[str, list[tuple[int, ast.expr, str | None, list[str]]]]
+
+
+@functools.lru_cache(maxsize=4096)
+def _reads(source: str) -> _Reads:
+    found = _Reads([], {}, {})
+    for index, node in enumerate(ast.walk(_tree(source))):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            found.imports.append(node)
+        if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
+            continue
+        parts: list[str] = []
+        root: ast.expr = node
+        while isinstance(root, ast.Attribute):
+            parts.append(root.attr)
+            root = root.value
+        parts.reverse()
+        start = root.id if isinstance(root, ast.Name) else None
+        entry = (index, node, start, parts)
+        if start is not None:
+            found.by_root.setdefault(start, []).append(entry)
+        if isinstance(node, ast.Attribute):
+            found.by_member.setdefault(node.attr, []).append(entry)
+    return found
+
+
 def _readers(
     ref: str,
     rel: str,
@@ -519,7 +551,15 @@ def _readers(
     if result.returncode not in (0, 1):
         _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{ref}:{rel}")
     readers: dict[str, set[str]] = {}
-    for match in result.stdout.split("\0"):
+    members = {binding.rsplit(".", 1)[1] for binding in bindings if "." in binding}
+    # A common name matches hundreds of files that cannot mean this one: without an import that names the module, and
+    # without a changed member name, no line of theirs reads it. Only a package can be imported without its own name
+    # (`from . import value`).
+    mentions = {module.rpartition(".")[2], *members}
+    is_package = rel.endswith("/__init__.py")
+    matches = result.stdout.split("\0")
+    _read_ahead(ref, [m.removeprefix(f"{ref}:") for m in matches if m.endswith(".py")])
+    for match in matches:
         if not match:
             continue
         path = match.removeprefix(f"{ref}:")
@@ -528,7 +568,10 @@ def _readers(
         source = _git("show", f"{ref}:{path}")
         if source is None:
             _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{ref}:{path}")
+        if path != rel and not is_package and not any(word in source for word in mentions):
+            continue
         tree = _tree(source)
+        reads = _reads(source)
         aliases = (
             {name: name for name in bindings if "." not in name} if path == rel else {}
         )
@@ -540,12 +583,12 @@ def _readers(
             if path.endswith("/__init__.py")
             else consumer.rpartition(".")[0]
         )
-        for node in ast.walk(tree):
+        for node in reads.imports:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name == module:
                         aliases[alias.asname or alias.name] = ""
-            elif isinstance(node, ast.ImportFrom):
+            else:
                 parts = package.split(".")
                 if node.level:
                     owner = ".".join(
@@ -561,37 +604,35 @@ def _readers(
                         aliases[alias.asname or alias.name] = alias.name
                     if f"{owner}.{alias.name}" == module:
                         aliases[alias.asname or alias.name] = ""
+        starts = set(aliases)
+        if module in aliases:
+            starts.update(reads.by_root)  # `import a.b.module` is read as a.b.module.name
+        candidates = {
+            entry[0]: entry
+            for table, keys in ((reads.by_root, starts), (reads.by_member, members))
+            for key in keys
+            for entry in table.get(key, ())
+        }
+        if not candidates:
+            continue
         spans = function_spans(source)
         top = {
             line: stmt
             for stmt in tree.body
             for line in range(stmt.lineno, (stmt.end_lineno or stmt.lineno) + 1)
         }
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(
-                node.ctx, ast.Load
-            ):
-                continue
-            parts = []
-            root = node
-            while isinstance(root, ast.Attribute):
-                parts.append(root.attr)
-                root = root.value
-            parts.reverse()
+        for _, node, start, parts in (candidates[index] for index in sorted(candidates)):
             name = (
-                ".".join(filter(None, (aliases[root.id], *parts)))
-                if isinstance(root, ast.Name) and root.id in aliases
+                ".".join(filter(None, (aliases[start], *parts)))
+                if start in aliases
                 else ""
             )
-            if isinstance(root, ast.Name) and module in aliases:
-                dotted = ".".join((root.id, *parts))
+            if start is not None and module in aliases:
+                dotted = ".".join((start, *parts))
                 if dotted.startswith(module + "."):
                     name = dotted.removeprefix(module + ".")
             # Instance member references need no module import at the call site.
-            member = isinstance(node, ast.Attribute) and any(
-                "." in binding and binding.rsplit(".", 1)[1] == node.attr
-                for binding in bindings
-            )
+            member = isinstance(node, ast.Attribute) and node.attr in members
             if name not in bindings and not member:
                 continue
             if settings().is_test(path):
@@ -1128,7 +1169,30 @@ def _git(*args: str) -> str | None:
     return result.stdout
 
 
-@functools.lru_cache(maxsize=1024)
+def _read_ahead(ref: str, paths: list[str]) -> None:
+    """Read many files of one commit in one process, for the `_git("show", ...)` calls that follow."""
+    names = [f"{ref}:{path}" for path in paths if (REPO_ROOT, ("show", f"{ref}:{path}")) not in _git_answers]
+    if not names or not _FULL_SHA_RE.match(names[0]):
+        return
+    out = subprocess.run(
+        ["git", "cat-file", "--batch"], cwd=REPO_ROOT, input="\n".join(names).encode() + b"\n",
+        capture_output=True, timeout=60, check=True,
+    ).stdout
+    at = 0
+    for name in names:
+        end = out.index(b"\n", at)
+        header = out[at:end].split()
+        at = end + 1
+        if header[-1] == b"missing":
+            continue
+        size = int(header[-1])
+        # The same newline handling as the text mode of `_git`.
+        text = out[at : at + size].decode().replace("\r\n", "\n").replace("\r", "\n")
+        _git_answers[REPO_ROOT, ("show", name)] = text
+        at += size + 1
+
+
+@functools.lru_cache(maxsize=4096)
 def _tree(source: str) -> ast.Module:
     """The parsed source; selection only reads it, so one tree serves every question about that text."""
     return ast.parse(source)
