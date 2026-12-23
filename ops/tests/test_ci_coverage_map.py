@@ -186,3 +186,69 @@ def test_publish_uploads_this_shard_to_the_repositorys_package(nightly, monkeypa
     assert (request.method, request.full_url) == (
         "PUT", "https://git.gen.pro/api/packages/GEN/generic/demo-coverage/77/shard-1.json.gz")
     assert json.loads(gzip.decompress(request.data))["shard_count"] == 1
+
+
+def timed_map(times: dict[str, float]) -> dict:
+    """A map whose tests took these seconds, one third in each phase."""
+    return {"node_durations": {node: [seconds / 3] * 3 for node, seconds in times.items()}}
+
+
+def test_shards_follow_the_nightly_times_and_run_every_target_once(tmp_path, capsys):
+    # intent: mav, shards rebalance every night. Forty files of very different length end within a few percent of each
+    # other, a file's tests count together, and nothing is dropped or repeated.
+    # sabotage: split by position in the sorted list.
+    module = load(tmp_path)
+    files = [f"tests/test_{number:02d}.py" for number in range(40)]
+    times = {f"{name}::test_{part}": (number % 13) ** 2 / 2 for number, name in enumerate(files) for part in "ab"}
+    plan = module.split(files, timed_map(times), 4)
+    assert sorted(name for shard in plan for name in shard) == files
+    loads = [sum(times[f"{name}::test_{part}"] for name in shard for part in "ab") for shard in plan]
+    assert max(loads) / min(loads) < 1.05
+    assert module.split(files[::-1] + files, timed_map(times), 4) == plan
+    assert "have no time yet" not in capsys.readouterr().err
+
+
+def test_new_tests_count_as_an_average_file_and_are_named(tmp_path, capsys):
+    # intent: files the nightly has not seen are spread out, never gathered on one shard, and the log says which.
+    # sabotage: give them zero seconds.
+    module = load(tmp_path)
+    cov_map = timed_map({"tests/test_old.py::test_a": 30, "tests/test_small.py::test_a": 10})
+    new = [f"tests/test_new{number}.py" for number in range(4)]
+    plan = module.split(["tests/test_small.py", *new], cov_map, 2)
+    assert [len(set(shard) & set(new)) for shard in plan] == [2, 2]
+    assert "4 of 5 targets have no time yet: tests/test_new0.py" in capsys.readouterr().err
+
+
+def test_a_small_selection_uses_few_shards(tmp_path):
+    # intent: a small PR does not start every machine; single tests and whole files can be mixed.
+    # sabotage: ignore `fit`.
+    module = load(tmp_path)
+    cov_map = timed_map({"tests/test_a.py::test_1": 50, "tests/test_a.py::test_2": 60, "tests/test_b.py::test_1": 70})
+    targets = ["tests/test_a.py::test_1", "tests/test_b.py"]
+    assert module.split(targets, cov_map, 4, fit=200) == [sorted(targets), [], [], []]
+    assert module.split(targets, cov_map, 4, fit=100) == [["tests/test_b.py"], ["tests/test_a.py::test_1"], [], []]
+    assert module.split(targets, cov_map, 4, fit=100, per_file=100)[2:] == [[], []]
+
+
+def test_split_reads_the_fetched_map_and_refuses_to_run_without_it(nightly, monkeypatch, capsys):
+    # intent: the shard command prints its own files from the real nightly's times, and without a map it stops by name
+    # instead of splitting another way, which would leave tests that no shard runs.
+    # sabotage: split by name when the map is missing.
+    root, _, _ = nightly
+    module = load(root)
+    names = "tests/test_core.py\ntests/test_reuse.py\ncontracts/tests/test_store.py\n"
+    monkeypatch.setattr(module, "MAP_PATH", root / "none.json")
+    monkeypatch.setattr(module.sys, "stdin", io.StringIO(names))
+    monkeypatch.setattr(module, "load", lambda real=module.load: real(root / "none.json"))
+    with pytest.raises(module.CoverageMapError, match="CI_COVERAGE_MAP_REQUIRED"):
+        module.main(["split", "1", "2"])
+    recorded = json.loads(gzip.decompress((root / "shard.json.gz").read_bytes()))
+    monkeypatch.setattr(module, "load", lambda: recorded)
+    seen = []
+    for shard in ("1", "2"):
+        monkeypatch.setattr(module.sys, "stdin", io.StringIO(names))
+        assert module.main(["split", shard, "2"]) == 0
+        seen += capsys.readouterr().out.split()
+    assert sorted(seen) == sorted(names.split())
+    with pytest.raises(module.CoverageMapError, match="CI_COVERAGE_SPLIT_INVALID"):
+        module.main(["split", "3", "2"])

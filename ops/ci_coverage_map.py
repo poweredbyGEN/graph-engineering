@@ -17,6 +17,7 @@ Contract:
   seconds for shard packing and slow-test reports.
 - PR: `fetch` downloads every shard of the newest complete nightly and merges them into .ci-coverage-map.json.
   A missing or incomplete map fails with a typed error; selection never guesses.
+- Shards: `split K N` packs test files or nodes by the map's times, so the balance follows every nightly.
 - Selection, per changed source file: changed lines map to the innermost enclosing function (by qualified name, so
   line drift since the nightly does not matter). Declarations follow references to measured blocks or direct tests.
   Executable import-time effects use static import edges. A function that existed at the map's commit but no test
@@ -25,6 +26,7 @@ Contract:
 
 from __future__ import annotations
 
+import argparse
 import ast
 import datetime as dt
 import functools
@@ -1288,6 +1290,71 @@ def _reconcile_nodes(tests: set[str], source_commit: str, head: str) -> set[str]
     return reconciled
 
 
+# ------------------------------------------------------------------- shards
+
+
+def measured_seconds(cov_map: dict) -> dict[str, float]:
+    """Seconds of every test and of every test file in the map: setup, call and teardown together."""
+    seconds: dict[str, float] = {}
+    for node, parts in cov_map["node_durations"].items():
+        seconds[node] = sum(parts)
+        path = node.split("::", 1)[0]
+        seconds[path] = seconds.get(path, 0.0) + seconds[node]
+    return seconds
+
+
+def split(targets: list[str], cov_map: dict, shards: int, fit: float = 0, per_file: float = 0) -> list[list[str]]:
+    """Give every test target to exactly one shard so that all shards take about the same time.
+
+    Principle (mav: shards are balanced again every night, by code): the times come from the last nightly's map and
+    from nowhere else. A committed timing file goes stale without anyone noticing, and a split by name or by count
+    puts the heavy files wherever they happen to sort. Every shard computes this alone, so the result depends only on
+    the targets and on the map, and `fetch` gives all shards of one run the same map.
+
+    `fit` starts fewer shards for a small selection: only as many as it needs at that many seconds each; the others get
+    nothing. `per_file` adds the measured cost of starting one more test file, for suites of many small files.
+    A target the nightly has not seen yet counts as an average file and is named in the log.
+    """
+    targets = sorted(set(targets))
+    seconds = measured_seconds(cov_map)
+    files = [value for name, value in seconds.items() if "::" not in name]
+    if not files:
+        _fail("CI_COVERAGE_NODE_DURATIONS_REQUIRED", "the map holds no test times")
+    unmeasured = [target for target in targets if target not in seconds]
+    if unmeasured:
+        print(f"[ci-split] {len(unmeasured)} of {len(targets)} targets have no time yet: {' '.join(unmeasured[:5])}",
+              file=sys.stderr)
+    average = sum(files) / len(files)
+    cost = {target: seconds.get(target, average) + per_file for target in targets}
+    used = min(shards, max(1, math.ceil(sum(cost.values()) / fit))) if fit else shards
+    plan: list[list[str]] = [[] for _ in range(shards)]
+    loads = [0.0] * used
+    # Heaviest first onto the lightest shard; names and shard numbers break ties, so every shard computes the same plan.
+    for target in sorted(targets, key=lambda name: (-cost[name], name)):
+        lightest = min(range(used), key=lambda index: (loads[index], index))
+        plan[lightest].append(target)
+        loads[lightest] += cost[target]
+    print(f"[ci-split] planned seconds per shard: {' '.join(str(round(load)) for load in loads)}", file=sys.stderr)
+    return [sorted(shard) for shard in plan]
+
+
+def _split_command(argv: list[str]) -> int:
+    """split K N [--fit SECONDS] [--per-file SECONDS]: targets on stdin, this shard's targets on stdout."""
+    parser = argparse.ArgumentParser(prog="ci_coverage_map.py split")
+    parser.add_argument("shard", type=int)
+    parser.add_argument("shards", type=int)
+    parser.add_argument("--fit", type=float, default=0)
+    parser.add_argument("--per-file", type=float, default=0)
+    args = parser.parse_args(argv)
+    if not 1 <= args.shard <= args.shards or args.fit < 0 or args.per_file < 0:
+        _fail("CI_COVERAGE_SPLIT_INVALID", f"shard {args.shard} of {args.shards}")
+    targets = sys.stdin.read().split("\n")
+    mine = split([name for name in targets if name], load(), args.shards, args.fit, args.per_file)[args.shard - 1]
+    if mine:
+        print("\n".join(mine))
+    return 0
+
+
 def main(argv: list[str]) -> int:
     command = argv[0] if argv else ""
     if command == "build":
@@ -1343,9 +1410,9 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 0
-    print(
-        "usage: ci_coverage_map.py build OUT | publish OUT | fetch SHARDS", file=sys.stderr
-    )
+    if command == "split":
+        return _split_command(argv[1:])
+    print("usage: ci_coverage_map.py build OUT | publish OUT | fetch SHARDS | split K N", file=sys.stderr)
     return 2
 
 
