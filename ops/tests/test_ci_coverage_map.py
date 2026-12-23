@@ -102,6 +102,7 @@ def registry(monkeypatch, module, uploads):
         return uploads[int(url.removeprefix(prefix).split("/")[0])][1]
 
     monkeypatch.setattr(module, "_get", get)
+    monkeypatch.delenv("CI_PIPELINE_EVENT", raising=False)  # as the nightly, whichever event runs this test
 
 
 def test_a_red_parallel_nightly_still_selects_exactly_what_ran(nightly, monkeypatch, tmp_path):
@@ -252,3 +253,33 @@ def test_split_reads_the_fetched_map_and_refuses_to_run_without_it(nightly, monk
     assert sorted(seen) == sorted(names.split())
     with pytest.raises(module.CoverageMapError, match="CI_COVERAGE_SPLIT_INVALID"):
         module.main(["split", "3", "2"])
+
+
+def test_every_run_of_one_commit_uses_the_same_map(tmp_path, monkeypatch):
+    # intent: a rerun skips the shards that passed before, so a map published in between must not move the split. The
+    # nightly has no earlier run to agree with and takes the newest map.
+    # sabotage: order by the pipeline's start time alone.
+    write(tmp_path, {"scripts/ci/coverage-map.json": json.dumps(SETTINGS)})
+    git(tmp_path, "init", "-q")
+    head = commit(tmp_path, {"a.txt": "a"})
+    module = load(tmp_path)
+    made = float(git(tmp_path, "show", "-s", "--format=%ct", head))
+    hour = 3600
+    stamp = lambda offset: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(made + offset * hour))  # noqa: E731
+    maps = [{"name": "demo-coverage", "version": str(number), "created_at": stamp(offset)}
+            for number, offset in ((10, -30), (11, -6), (12, -1), (13, 18))]
+    maps.append({"name": "other-coverage", "version": "99", "created_at": stamp(-6)})
+    monkeypatch.setenv("CI_COMMIT_SHA", head)
+    order = lambda started, listed=maps: module._map_order(listed, started, module._commit_time(started))  # noqa: E731
+    for event in ("pull_request", "push", "manual"):
+        monkeypatch.setenv("CI_PIPELINE_EVENT", event)
+        assert order(made + hour)[0] == 11, "the first run"
+        assert order(made + 40 * hour)[0] == 11, "a rerun after another nightly"
+    # A commit older than every map takes the oldest one, on every run.
+    assert order(made + 5 * hour, maps[2:])[0] == order(made + 40 * hour, maps[2:])[0] == 12
+    monkeypatch.setenv("CI_PIPELINE_EVENT", "cron")
+    assert order(made + 40 * hour)[0] == 13
+    monkeypatch.setenv("CI_PIPELINE_EVENT", "pull_request")
+    monkeypatch.setenv("CI_COMMIT_SHA", "0" * 40)
+    with pytest.raises(module.CoverageMapError, match="CI_COVERAGE_COMMIT_TIME_REQUIRED"):
+        module._commit_time(made)

@@ -898,6 +898,35 @@ def _created(stamp: str) -> float:
     return dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
 
 
+def _map_order(versions: list[dict], started: float, commit_time: float) -> list[int]:
+    """Nightlies in the order this run may use them.
+
+    Principle: every run of one commit reads the same map. A rerun skips the shards that already passed on that commit;
+    if a newer map moved the split in between, a test could sit in a skipped shard this time and in a failed one last
+    time, and run nowhere. So the newest map from before the commit comes first. A commit older than every map takes
+    the oldest one, which later nightlies do not change either.
+    """
+    created: dict[int, float] = {}
+    for version in versions:
+        if version["name"] == settings().package:
+            stamp = _created(version["created_at"])
+            number = int(version["version"])
+            created[number] = min(stamp, created.get(number, stamp))
+    settled = [number for number in created if created[number] <= started - MAP_SETTLE_SECONDS]
+    before = [number for number in settled if created[number] <= commit_time - MAP_SETTLE_SECONDS]
+    return sorted(before, reverse=True) + sorted(set(settled) - set(before))
+
+
+def _commit_time(started: float) -> float:
+    """When the tested commit was made. The nightly has no earlier run to agree with, so it uses the newest map."""
+    if os.environ.get("CI_PIPELINE_EVENT", "cron") == "cron":
+        return started
+    stamp = _git("show", "-s", "--format=%ct", os.environ.get("CI_COMMIT_SHA") or "HEAD")
+    if not stamp:
+        _fail("CI_COVERAGE_COMMIT_TIME_REQUIRED", os.environ.get("CI_COMMIT_SHA", "HEAD"))
+    return float(stamp)
+
+
 def fetch(shards: int, target: Path = MAP_PATH) -> dict:
     """Merge the newest nightly whose every shard published, into `target`."""
     if shards < 1:
@@ -908,15 +937,7 @@ def fetch(shards: int, target: Path = MAP_PATH) -> dict:
         versions = json.loads(
             _get(f"{FORGE}/v1/packages/GEN?type=generic&q={settings().package}&limit=50")
         )
-        pipelines = sorted(
-            {
-                int(v["version"])
-                for v in versions
-                if v["name"] == settings().package
-                and _created(v["created_at"]) <= started - MAP_SETTLE_SECONDS
-            },
-            reverse=True,
-        )
+        pipelines = _map_order(versions, started, _commit_time(started))
     except CoverageMapError:
         raise
     except (OSError, http.client.HTTPException) as exc:
