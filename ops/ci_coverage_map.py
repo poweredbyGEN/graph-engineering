@@ -86,6 +86,9 @@ class Settings(NamedTuple):
                 return f"{module}.{rest}".removesuffix(".__init__")
         return None
 
+    def is_own(self, module: str | None) -> bool:
+        return any(f"{module}.".startswith(f"{own}.") for own in self.sources.values())
+
     def is_test(self, rel: str) -> bool:
         return any(rel.startswith(root + "/") for root in self.tests)
 
@@ -188,6 +191,8 @@ _VALUE_CONSTRUCTORS = {
     "TypeAdapter",
     "AfterValidator",
     "logging.getLogger",
+    "TypeVar",
+    "ParamSpec",
     "set",
     "tuple",
     "dict",
@@ -212,7 +217,7 @@ _FUNCTION_DECORATORS = {
 }
 # Outside packages whose import only defines things. Any other newly imported package keeps every importer: whether some
 # other file loads it already cannot be told from the text, because that file may be new too or rarely loaded itself.
-_DECLARATIVE_PACKAGES = {"pydantic", "pydantic_core", "asyncpg", "gen_contracts", "mcp"}
+_DECLARATIVE_PACKAGES = {"pydantic", "pydantic_core", "asyncpg", "gen_contracts", "mcp", "httpx"}
 
 
 def _decorator_name(node: ast.expr) -> str:
@@ -222,7 +227,11 @@ def _decorator_name(node: ast.expr) -> str:
 def _plain_class(node: ast.ClassDef) -> bool:
     return (
         all(_decorator_name(d) in _CLASS_DECORATORS for d in node.decorator_list)
-        and not node.keywords
+        # `total` only tells TypedDict which keys are required; any other keyword is an argument to someone's code.
+        and all(
+            keyword.arg == "total" and any(_decorator_name(base) == "TypedDict" for base in node.bases)
+            for keyword in node.keywords
+        )
         and not any(isinstance(base, ast.Call) for base in node.bases)
     )
 
@@ -333,7 +342,7 @@ def _declaration_lines(
                         _decorator_name(d) not in _FUNCTION_DECORATORS
                         for d in node.decorator_list
                     ) or any(
-                        isinstance(child, ast.Call)
+                        isinstance(child, ast.Call) and not _builds_a_value(child)
                         for expression in [node.args, node.returns]
                         if expression is not None
                         for child in ast.walk(expression)
@@ -349,11 +358,11 @@ def _declaration_lines(
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
                 if any(alias.name == "*" for alias in node.names):
                     return False
-                # Follow named local imports as bindings. Side-effect-only or
-                # unclassified third-party imports still own module initialization.
+                # Follow named imports of our own modules as bindings, by their short or their full name. Side-effect-only
+                # or unclassified third-party imports still own module initialization.
                 local = (
                     isinstance(node, ast.ImportFrom)
-                    and node.level > 0
+                    and (node.level > 0 or settings().is_own(node.module))
                     and all(
                         (alias.asname or alias.name) in loaded for alias in node.names
                     )

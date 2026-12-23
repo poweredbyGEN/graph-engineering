@@ -293,7 +293,7 @@ def test_only_constants_and_value_constructors_bind_a_name(tmp_path):
     for value, binds in (
         ("7", True), ("('a', LIMIT)", True), ("frozenset({LIMIT})", True), ("tuple(sorted(NAMES))", True),
         ("tuple(ROWS.items())", True), ("frozenset(name.rstrip('?') for name in NAMES)", True),
-        ("logging.getLogger(__name__)", True), ("Annotated[str, AfterValidator(check)]", True),
+        ("logging.getLogger(__name__)", True), ("TypeVar('T')", True), ("Annotated[str, AfterValidator(check)]", True),
         ("sorted(NAMES, key=reg)", False), ("tuple(map(reg, NAMES))", False), ("max(LIMIT, 1)", False),
         ("SHARED.setdefault('limit', LIMIT)", False), ("[reg(name) for name in NAMES]", False),
         ("reg() if LIMIT else None", False), ("ROWS.pop('a')", False), ("prompt()", False),
@@ -347,7 +347,15 @@ def test_selection_follows_what_a_change_can_reach(nightly, monkeypatch, tmp_pat
         # The value travels through late.py to a test that names neither file, by a constructor and by a class.
         ("ORDER = 7", "ORDER = 8", {"tests/test_reuse.py::test_rows"}),
         ("WIDTH = 9", "WIDTH = 10", {"tests/test_reuse.py::test_span"}),
-        (signature, "def rewrapped(names=frozenset({1})):", None),
+        # A default that only builds a value belongs to the function; one that calls anything else runs at import.
+        (signature, "def rewrapped(names=frozenset({1})):", set()),
+        (signature, "def rewrapped(names=print()):", None),
+        # Our own module by its full name is the same import as by its short one, as long as the name is read.
+        ("import os\n", "import os\nfrom app.store import save\nKEEP = (save,)\n", set()),
+        ("import os\n", "import os\nfrom app.store import save\n", None),
+        ("import os\n", "import os\nfrom apps.store import save\nKEEP = (save,)\n", None),
+        ("import os\n", "import os\nfrom typing import TypedDict\n\n\nclass Row(TypedDict, total=False):\n    a: int\n", set()),
+        ("import os\n", "import os\nfrom typing import TypedDict\n\n\nclass Row(TypedDict, hook=os):\n    a: int\n", None),
         ("import os\n", typing_only + "else:\n    custom_hooks = print()\n", None),
         ("import os\n", "import os\nimport custom_hooks\n", None),
         ("ORDER = 7", "ORDER = max(7, 1)", None),
