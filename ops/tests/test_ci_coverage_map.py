@@ -20,13 +20,13 @@ SETTINGS = {
 }
 FILES = {
     "src/demo/__init__.py": "",
-    "src/demo/core.py": "ORDER = 7\n\n\ndef used():\n    return 1\n\n\ndef fails():\n    return 2\n\n\ndef unused():\n    return 3\n",
-    "src/demo/late.py": "from demo import core\n\nROWS = max(core.ORDER, 1)\n",
-    "src/demo/reuse.py": "from .late import ROWS\n\n\ndef rows():\n    return ROWS\n",
+    "src/demo/core.py": "import os\n\nORDER = 7\nWIDTH = 9\n\n\ndef used():\n    return 1\n\n\ndef fails():\n    return 2\n\n\ndef unused():\n    return 3\n\n\ndef rewrapped(names=frozenset()):\n    return names\n",
+    "src/demo/late.py": "from demo import core\n\nROWS = tuple((core.ORDER,))\n\n\nclass Row:\n    span = core.WIDTH\n",
+    "src/demo/reuse.py": "from .late import ROWS, Row\n\n\ndef rows():\n    return ROWS[0]\n\n\ndef span():\n    return Row.span\n",
     "app/__init__.py": "",
     "app/store.py": "def save():\n    return 'saved'\n",
     "tests/test_core.py": "from demo import core\n\n\ndef test_used():\n    assert core.used() == 1\n\n\ndef test_red():\n    assert core.fails() == 0\n",
-    "tests/test_reuse.py": "from demo import reuse\n\n\ndef test_rows():\n    assert reuse.rows() == 7\n",
+    "tests/test_reuse.py": "from demo import reuse\n\n\ndef test_rows():\n    assert reuse.rows() == 7\n\n\ndef test_span():\n    assert reuse.span() == 9\n",
     "contracts/tests/test_store.py": "from app import store\n\n\ndef test_save():\n    assert store.save() == 'saved'\n",
 }
 
@@ -81,7 +81,7 @@ def nightly(tmp_path_factory):
          "--import-mode=importlib", "tests", "contracts/tests"],
         cwd=root, env=env, capture_output=True, text=True,
     )
-    assert "1 failed, 3 passed" in run.stdout, run.stdout + run.stderr
+    assert "1 failed, 4 passed" in run.stdout, run.stdout + run.stderr
     subprocess.run([sys.executable, str(OWNER), "build", "shard.json.gz"], cwd=root, env=env, check=True)
     return root, base, (root / "shard.json.gz").read_bytes()
 
@@ -116,7 +116,7 @@ def test_a_red_parallel_nightly_still_selects_exactly_what_ran(nightly, monkeypa
     found = module.fetch(1, tmp_path / "map.json")
     assert module.load(tmp_path / "map.json") == found
     assert found["source_commit"] == base
-    assert len(found["node_durations"]) == 4
+    assert len(found["node_durations"]) == 5
 
     def selected(path, old, new):
         head = commit(root, {path: FILES[path].replace(old, new)})
@@ -283,3 +283,79 @@ def test_every_run_of_one_commit_uses_the_same_map(tmp_path, monkeypatch):
     monkeypatch.setenv("CI_COMMIT_SHA", "0" * 40)
     with pytest.raises(module.CoverageMapError, match="CI_COVERAGE_COMMIT_TIME_REQUIRED"):
         module._commit_time(made)
+
+
+def test_only_constants_and_value_constructors_bind_a_name(tmp_path):
+    # intent: an import-time call can register, store or run anything, so a changed assignment that makes one keeps
+    # every importer; so does an unchanged one that reads a changed name.
+    # sabotage: trust a call by its text, by its method name, or whatever function it is given.
+    module = load(tmp_path)
+    for value, binds in (
+        ("7", True), ("('a', LIMIT)", True), ("frozenset({LIMIT})", True), ("tuple(sorted(NAMES))", True),
+        ("tuple(ROWS.items())", True), ("frozenset(name.rstrip('?') for name in NAMES)", True),
+        ("logging.getLogger(__name__)", True), ("Annotated[str, AfterValidator(check)]", True),
+        ("sorted(NAMES, key=reg)", False), ("tuple(map(reg, NAMES))", False), ("max(LIMIT, 1)", False),
+        ("SHARED.setdefault('limit', LIMIT)", False), ("[reg(name) for name in NAMES]", False),
+        ("reg() if LIMIT else None", False), ("ROWS.pop('a')", False), ("prompt()", False),
+    ):
+        assert module._declaration_lines(f"H = {value}\n", {1}, set()) == ({"H"} if binds else None), value
+
+
+def test_changed_lines_are_the_ones_that_mean_something_else(tmp_path):
+    # intent: rewrapped code is unchanged, and nothing that changed is ever dropped, also on a shared or moved line.
+    # sabotage: subtract unchanged lines last, or trust Git's lines for a moved statement.
+    module = load(tmp_path)
+    for before, after, old, new, expected in (
+        ("A = (1)\n", "A = 1\n", {1}, {1}, (set(), set())),
+        ("A = 1; B = 2\n", "A = 9; B = 2\n", {1}, {1}, ({1}, {1})),
+        # Of two swapped statements one counts as moved, whichever of them Git's diff shows.
+        ("A = 1\nB = 2\n", "B = 2\nA = 1\n", {1}, {2}, ({2}, {1})),
+        ("A = 1\nB = 2\n", "B = 2\nA = 1\n", {2}, {1}, ({2}, {1})),
+        ("def f(a):\n    return 1\n", "def f(\n    a\n):\n    return 2\n", {1, 2}, {1, 2, 3, 4}, ({2}, {4})),
+        ("class C:\n    x = 1\n    y = 2\n", "class C:\n    x = (1)\n    y = 3\n", {2, 3}, {2, 3}, ({3}, {3})),
+        ("class C:\n    x = 1; y = 2\n", "class C:\n    x = 1; y = 3\n", {2}, {2}, ({2}, {2})),
+    ):
+        assert module.changed_meaning(before, after, old, new) == expected, (before, after)
+
+
+def test_selection_follows_what_a_change_can_reach(nightly, monkeypatch, tmp_path):
+    # intent: a change that only binds names selects the readers of those names; one that runs code while the module
+    # loads returns None, which means every importer.
+    # sabotage: skip changed_meaning, ignore the else branch of TYPE_CHECKING, or accept any imported package.
+    root, base, shard = nightly
+    module = load(root)
+    registry(monkeypatch, module, {1: (4 * 3600, shard)})
+    cov_map = module.fetch(1, tmp_path / "map.json")
+    core = root / "src/demo/core.py"
+    source = core.read_text()
+
+    def changed(old, new):
+        assert source.count(old) == 1
+        head = commit(root, {"src/demo/core.py": source.replace(old, new)})
+        try:
+            return module.select(cov_map, "src/demo/core.py", base, head)
+        finally:
+            git(root, "reset", "-q", "--hard", base)
+
+    signature = "def rewrapped(names=frozenset()):"
+    typing_only = "import os\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    import custom_hooks\n"
+    for old, new, tests in (
+        (signature, "# why\ndef rewrapped(\n    names=frozenset(),\n):", set()),
+        ("import os\n", typing_only, set()),
+        ("import os\n", "import os\nfrom pydantic_core import PydanticCustomError\n", set()),
+        ("import os\n", "import os\nFIELDS = set('a b'.split())\n", set()),
+        # The value travels through late.py to a test that names neither file, by a constructor and by a class.
+        ("ORDER = 7", "ORDER = 8", {"tests/test_reuse.py::test_rows"}),
+        ("WIDTH = 9", "WIDTH = 10", {"tests/test_reuse.py::test_span"}),
+        (signature, "def rewrapped(names=frozenset({1})):", None),
+        ("import os\n", typing_only + "else:\n    custom_hooks = print()\n", None),
+        ("import os\n", "import os\nimport custom_hooks\n", None),
+        ("ORDER = 7", "ORDER = max(7, 1)", None),
+    ):
+        selected = changed(old, new)
+        assert (selected and selected.tests) == tests, new
+    # A new module takes the short way only while loading it just binds names.
+    for text, binds in (("SEED = frozenset({1})\n", True), ("import custom_hooks\n\nSEED = 1\n", False)):
+        head = commit(root, {"src/demo/fresh.py": text})
+        assert module.only_binds_names(head, "src/demo/fresh.py") is binds
+        git(root, "reset", "-q", "--hard", base)

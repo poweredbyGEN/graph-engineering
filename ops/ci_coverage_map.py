@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import ast
 import datetime as dt
+import difflib
 import functools
 import gzip
 import http.client
@@ -185,6 +186,8 @@ _VALUE_CONSTRUCTORS = {
     "frozenset",
     "MappingProxyType",
     "TypeAdapter",
+    "AfterValidator",
+    "logging.getLogger",
     "set",
     "tuple",
     "dict",
@@ -192,6 +195,9 @@ _VALUE_CONSTRUCTORS = {
     "sorted",
     "len",
 }
+# Methods that only read their object and return a new value. Extend this only with a method that no class uses to store,
+# register or run something.
+_READING_METHODS = {"items", "keys", "values", "strip", "lstrip", "rstrip"}
 _CLASS_DECORATORS = {"dataclass", "dataclasses.dataclass"}
 _FUNCTION_DECORATORS = {
     "classmethod",
@@ -204,8 +210,9 @@ _FUNCTION_DECORATORS = {
     "contextmanager",
     "asynccontextmanager",
 }
-# Schema and driver packages whose import publishes no state of ours.
-_DECLARATIVE_PACKAGES = {"pydantic", "asyncpg", "gen_contracts"}
+# Outside packages whose import only defines things. Any other newly imported package keeps every importer: whether some
+# other file loads it already cannot be told from the text, because that file may be new too or rarely loaded itself.
+_DECLARATIVE_PACKAGES = {"pydantic", "pydantic_core", "asyncpg", "gen_contracts", "mcp"}
 
 
 def _decorator_name(node: ast.expr) -> str:
@@ -220,23 +227,17 @@ def _plain_class(node: ast.ClassDef) -> bool:
     )
 
 
-def _assignment_calls(tree: ast.Module) -> set[tuple[str, str]]:
-    """Each module-level assignment's calls, by target, to recognise the ones a change left alone."""
-    return {
-        (target.id, ast.unparse(child))
-        for node in tree.body
-        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None
-        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
-        if isinstance(target, ast.Name)
-        for child in ast.walk(node.value)
-        if isinstance(child, ast.Call)
-    }
+def _builds_a_value(call: ast.Call) -> bool:
+    """A value constructor or reading method that is not handed a function: `sorted(x, key=register)` can do anything."""
+    known = ast.unparse(call.func) in _VALUE_CONSTRUCTORS or (
+        isinstance(call.func, ast.Attribute) and call.func.attr in _READING_METHODS
+    )
+    return known and not any(keyword.arg in ("key", None) for keyword in call.keywords)
 
 
 def _assignment_names(
     node: ast.Assign | ast.AnnAssign | ast.AugAssign,
     literal_maps: set[str],
-    stable_calls: set[tuple[str, str]] = frozenset(),
 ) -> set[str] | None:
     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
     # A literal unpack neither invokes a producer nor mutates a shared object.
@@ -254,15 +255,11 @@ def _assignment_names(
     for child in ast.walk(node.value) if node.value is not None else ():
         if (
             isinstance(child, ast.Call)
-            and ast.unparse(child.func) not in _VALUE_CONSTRUCTORS
+            and not _builds_a_value(child)
             # A method of a string literal ("a b".split()) reads nothing but the literal.
             and not (
                 isinstance(child.func, ast.Attribute)
                 and isinstance(child.func.value, ast.Constant)
-            )
-            # The same call for the same name ran before the change too, so only the bound value differs.
-            and not all(
-                (target.id, ast.unparse(child)) in stable_calls for target in targets
             )
             and not (
                 isinstance(child.func, ast.Attribute)
@@ -279,21 +276,21 @@ def _assignment_names(
     return {target.id for target in targets}
 
 
+def _typing_only(node: ast.stmt | None) -> bool:
+    """A block that only a type checker reads: `if TYPE_CHECKING:` with no else. It never runs."""
+    return (
+        isinstance(node, ast.If)
+        and ast.unparse(node.test) in {"TYPE_CHECKING", "typing.TYPE_CHECKING"}
+        and not node.orelse
+    )
+
+
 def _bound_names(source: str, statement: ast.stmt | None) -> set[str] | None:
-    """The names an assignment or a declarative class binds, or None when the statement can do anything else."""
-    if isinstance(statement, ast.ClassDef):
-        lines = set(range(statement.lineno, (statement.end_lineno or statement.lineno) + 1))
-        declarative = _plain_class(statement) and _declaration_lines(source, lines) is not None
-        return {statement.name} if declarative else None
-    if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+    """The name a declarative class binds, or None for a statement that can do anything else while it loads."""
+    if not isinstance(statement, ast.ClassDef) or not _plain_class(statement):
         return None
-    targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-    names = [
-        name
-        for target in targets
-        for name in (target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target])
-    ]
-    return {name.id for name in names} if all(isinstance(name, ast.Name) for name in names) else None
+    lines = set(range(statement.lineno, (statement.end_lineno or statement.lineno) + 1))
+    return {statement.name} if _declaration_lines(source, lines) is not None else None
 
 
 def _import_sources(tree: ast.AST) -> set[str]:
@@ -314,7 +311,6 @@ def _declaration_lines(
     source: str,
     lines: set[int],
     stable_imports: set[str] | None = None,
-    stable_calls: set[tuple[str, str]] = frozenset(),
 ) -> set[str] | None:
     """Return touched bindings, or None for executable module/class statements."""
     bindings: set[str] = set()
@@ -417,10 +413,12 @@ def _declaration_lines(
                     return False
                 bindings.update(prefix + name for name in names - {"set", "get_args"})
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-                targets = _assignment_names(node, literal_maps, stable_calls)
+                targets = _assignment_names(node, literal_maps)
                 if targets is None:
                     return False
                 bindings.update(prefix + name for name in targets)
+            elif _typing_only(node):
+                continue
             elif not (
                 index == 0
                 and isinstance(node, ast.Expr)
@@ -609,6 +607,8 @@ def _readers(
                 ):
                     continue
                 statement = top.get(node.lineno)
+                if _typing_only(statement):
+                    continue
                 if isinstance(
                     statement, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Assert)
                 ):
@@ -621,10 +621,9 @@ def _readers(
                             for target, read_blocks in consumers.items():
                                 readers.setdefault(target, set()).update(read_blocks)
                         continue
-                # An unchanged assignment or class computes its value from this binding while its module loads. It ran
-                # before the change too, so what can differ is the value it binds: every reader of those names in any
-                # module, plus the tests that run or read this module. A statement that binds no plain name (a bare
-                # call, an item or attribute write, +=) can change another module's state, so it keeps every importer.
+                # An unchanged declarative class reads this binding while its module loads, so what can differ is the
+                # class: every reader of its name in any module, plus the tests that run or read this module. Any other
+                # statement can change another module's state, so it keeps every importer.
                 bound = _bound_names(source, statement)
                 if bound is None:
                     return None
@@ -1152,21 +1151,93 @@ def changed_lines(base: str, head: str, rel: str) -> tuple[set[int], set[int]]:
     return old, new
 
 
+def only_binds_names(ref: str, rel: str) -> bool:
+    """Whether loading this file defines names and does nothing else, so only its readers can notice it."""
+    source = _git("show", f"{ref}:{rel}")
+    if source is None:
+        return False
+    everything = set(range(1, len(source.splitlines()) + 1))
+    return _declaration_lines(source, everything, set()) is not None
+
+
+def _node_lines(node: ast.stmt) -> set[int]:
+    first = min([node.lineno, *(d.lineno for d in getattr(node, "decorator_list", []))])
+    return set(range(first, (node.end_lineno or first) + 1))
+
+
+def _header(node: ast.stmt) -> str:
+    """Everything of a function or class except its body."""
+    return "|".join(
+        ast.dump(value) if isinstance(value, ast.AST) else str([ast.dump(item) for item in value])
+        for name, value in ast.iter_fields(node)
+        if name != "body" and isinstance(value, (ast.AST, list))
+    )
+
+
+def changed_meaning(before: str, after: str, old: set[int], new: set[int]) -> tuple[set[int], set[int]]:
+    """Keep only the changed lines whose statement does something else than before.
+
+    Principle: selection follows what the code does, not how it is written. Reformatting one file used to run all
+    974 minutes of tests, because a rewrapped signature looks like a changed one. Statements that parse to the same
+    tree, in the same order, are the same code; a moved statement still counts as changed. Docstrings are part of the
+    tree on purpose, because some of them are prompts.
+    """
+    unchanged: tuple[set[int], set[int]] = (set(), set())
+    changed: tuple[set[int], set[int]] = (set(), set())
+
+    def compare(left: list[ast.stmt], right: list[ast.stmt]) -> None:
+        blocks = difflib.SequenceMatcher(
+            None, [ast.dump(node) for node in left], [ast.dump(node) for node in right], autojunk=False
+        ).get_opcodes()
+        for tag, i, i_end, j, j_end in blocks:
+            sides = (left[i:i_end], right[j:j_end])
+            if tag == "equal":
+                for nodes, lines in zip(sides, unchanged, strict=True):
+                    lines.update(*map(_node_lines, nodes))
+                continue
+            scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            named = {node.name: node for node in sides[1] if isinstance(node, scopes)}
+            twins = [
+                (node, named[node.name])
+                for node in sides[0]
+                if isinstance(node, scopes)
+                and type(named.get(node.name)) is type(node)
+                and _header(node) == _header(named[node.name])
+            ]
+            same_header = {id(node) for pair in twins for node in pair}
+            for nodes, git_lines, same, other in zip(sides, (old, new), unchanged, changed, strict=True):
+                for node in nodes:
+                    lines = _node_lines(node)
+                    if id(node) in same_header:
+                        first = min(_node_lines(node.body[0]))  # a decorator of the first method is not the header
+                        same.update(line for line in lines if line < first)
+                        lines = {line for line in lines if line >= first}
+                        if isinstance(node, ast.ClassDef):
+                            continue  # its body is compared below
+                    # Git and this comparison can each call a different one of two swapped statements the moved one, so
+                    # a statement without a counterpart counts as changed also when Git shows none of its lines.
+                    other.update(lines & git_lines or lines)
+            for node, twin in twins:
+                if isinstance(node, ast.ClassDef):
+                    compare(node.body, twin.body)
+
+    compare(_tree(before).body, _tree(after).body)
+    # Changed lines win: an unchanged statement can share its line with a changed one.
+    return (old - unchanged[0]) | changed[0], (new - unchanged[1]) | changed[1]
+
+
 def select(cov_map: dict, rel: str, base: str, head: str) -> Selection | None:
     """Select measured blocks; None explicitly marks an import-time effect."""
     snapshots = [_git("show", f"{ref}:{rel}") for ref in (base, head)]
     old, new = changed_lines(base, head, rel)
+    if snapshots[0] is not None and snapshots[1] is not None:
+        old, new = changed_meaning(snapshots[0], snapshots[1], old, new)
     functions = [
         {name for _, _, name in function_spans(source)} if source is not None else set()
         for source in snapshots
     ]
     stable_imports = (
         _import_sources(_tree(snapshots[0])) & _import_sources(_tree(snapshots[1]))
-        if snapshots[0] is not None and snapshots[1] is not None
-        else set()
-    )
-    stable_calls = (
-        _assignment_calls(_tree(snapshots[0])) & _assignment_calls(_tree(snapshots[1]))
         if snapshots[0] is not None and snapshots[1] is not None
         else set()
     )
@@ -1184,7 +1255,7 @@ def select(cov_map: dict, rel: str, base: str, head: str) -> Selection | None:
             name for line in lines if (name := _innermost(spans, line)) is not None
         }
         changed[rel].update(touched if ref == base else touched & other)
-        bindings = _declaration_lines(source, lines, stable_imports, stable_calls)
+        bindings = _declaration_lines(source, lines, stable_imports)
         if bindings is None:
             return None
         bindings.update(name for name in touched - other if ".<locals>." not in name)
