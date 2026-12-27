@@ -378,3 +378,29 @@ def test_selection_follows_what_a_change_can_reach(nightly, monkeypatch, tmp_pat
         head = commit(root, {"src/demo/fresh.py": text})
         assert module.only_binds_names(head, "src/demo/fresh.py") is binds
         git(root, "reset", "-q", "--hard", base)
+
+
+def test_files_run_in_one_namespace_are_read_as_one_module(tmp_path):
+    # intent: parts run inside a host module read each other's names, and names another part imports, without an import;
+    # a module below the parts directory is an ordinary one and reaches the host through sys.modules.
+    # sabotage: drop `shared` from the settings, collect imports only from files already read, or match subdirectories.
+    root = tmp_path.resolve()
+    git(root, "init", "-q")
+    head = commit(root, {
+        "scripts/ci/coverage-map.json": json.dumps({**SETTINGS, "shared": {"src/demo/host.py": "src/demo/parts"}}),
+        "src/demo/__init__.py": "",
+        "src/demo/values.py": "WIDTH = 9\n",
+        "src/demo/host.py": "RUNS = 'parts'\n",
+        "src/demo/parts/a_first.py": "LIMIT = 3\n\n\ndef early():\n    return width\n",
+        "src/demo/parts/b_later.py": "from .values import WIDTH as width\n\n\ndef later():\n    return LIMIT\n",
+        "src/demo/parts/below/deep.py": "def deep():\n    return host_module().LIMIT\n\n\ndef other():\n    return LIMIT, width\n",
+        "tests/test_host.py": "from demo import host\n\n\ndef test_limit():\n    assert host.LIMIT == 3\n",
+        "tests/test_other.py": "LIMIT = 4\n\n\ndef test_own():\n    assert LIMIT\n",
+    })
+    module = load(root)
+    assert module._readers(head, "src/demo/parts/a_first.py", {"LIMIT"}) == {
+        "src/demo/parts/b_later.py": {"later"},
+        "src/demo/parts/below/deep.py": {"deep"},
+        "tests/test_host.py": set(),
+    }
+    assert module._readers(head, "src/demo/values.py", {"WIDTH"}) == {"src/demo/parts/a_first.py": {"early"}}

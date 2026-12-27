@@ -77,13 +77,14 @@ class Settings(NamedTuple):
     package: str  # Gitea generic package under GEN, e.g. "gen-mcp-server-coverage"
     sources: dict[str, str]  # source directory -> import name, e.g. {"src/gen_mcp_server": "gen_mcp_server"}
     tests: tuple[str, ...]  # test roots, e.g. ("tests", "contracts/tests")
-    # Optional: a module that runs a directory's files inside its own namespace, {"src/app/server.py": "src/app/parts"}.
-    # They read each other's names, and whatever any of them imports, without an import of their own.
+    # Optional: a module that runs a directory's own files (not its subdirectories) inside its namespace,
+    # {"src/app/server.py": "src/app/parts"}. They read each other's names, and whatever any of them imports, without
+    # an import of their own.
     shared: dict[str, str] = {}
 
     def host(self, rel: str) -> str:
         """The module whose namespace this file's names live in: itself, except for the parts of a shared module."""
-        return next((host for host, parts in self.shared.items() if rel.startswith(parts + "/")), rel)
+        return next((host for host, parts in self.shared.items() if rel.rpartition("/")[0] == parts), rel)
 
     def source_module(self, rel: str) -> str | None:
         """Import name of one measured source file, or None when the path is not measured source."""
@@ -481,6 +482,29 @@ def _reads(source: str) -> _Reads:
     return found
 
 
+def _import_aliases(path: str, reads: _Reads, module: str, bindings: set[str]) -> dict[str, str]:
+    """The names this file's imports give to the module ("") or to one of its changed names."""
+    host = settings().host(path)
+    consumer = settings().source_module(host) or path.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
+    package = consumer if host.endswith("/__init__.py") else consumer.rpartition(".")[0]
+    changed = {name.split(".", 1)[0] for name in bindings}
+    aliases = {}
+    for node in reads.imports:
+        if isinstance(node, ast.Import):
+            aliases.update({alias.asname or alias.name: "" for alias in node.names if alias.name == module})
+            continue
+        owner = node.module
+        if node.level:
+            parts = package.split(".")
+            owner = ".".join(parts[: len(parts) - node.level + 1] + ([node.module] if node.module else []))
+        for alias in node.names:
+            if owner == module and alias.name in changed:
+                aliases[alias.asname or alias.name] = alias.name
+            if f"{owner}.{alias.name}" == module:
+                aliases[alias.asname or alias.name] = ""
+    return aliases
+
+
 def _readers(
     ref: str,
     rel: str,
@@ -551,17 +575,22 @@ def _readers(
     names = {name.rsplit(".", 1)[-1] for name in bindings}
     readers: dict[str, set[str]] = {}
     members = {binding.rsplit(".", 1)[1] for binding in bindings if "." in binding}
+    if home in settings().shared:
+        # Such a module is also reached without an import (`sys.modules[...]`), so any `.name` may be this one.
+        members |= names
     # A common name matches hundreds of files that cannot mean this one: without an import that names the module, and
     # without a changed member name, no line of theirs reads it. Only a package can be imported without its own name
     # (`from . import value`).
     mentions = {module.rpartition(".")[2], *members}
     is_package = rel.endswith("/__init__.py")
-    inherited: dict[str, dict[str, str]] = {}
-    # A shared module's own file comes first: its parts see the names it imports.
-    for path in sorted(sources, key=lambda path: (settings().host(path) != path, path)):
-        source, words = sources[path]
+    # Files that run in one namespace see what any of them imports, whichever runs first: a function reads it later.
+    inherited: dict[str, dict[str, str]] = {host: {} for host in settings().shared}
+    for path, (source, words) in sources.items() if inherited else ():
         host = settings().host(path)
-        shares = host in settings().shared
+        if host in inherited and (is_package or not mentions.isdisjoint(words)):
+            inherited[host].update(_import_aliases(path, _reads(source), module, bindings))
+    for path, (source, words) in sources.items():
+        host = settings().host(path)
         if names.isdisjoint(words) and not inherited.get(host):
             continue
         if host != home and not is_package and mentions.isdisjoint(words) and not inherited.get(host):
@@ -571,37 +600,7 @@ def _readers(
         aliases = (
             {name: name for name in bindings if "." not in name} if host == home else dict(inherited.get(host, {}))
         )
-        consumer = settings().source_module(host) or path.removesuffix(".py").replace(
-            "/", "."
-        ).removesuffix(".__init__")
-        package = (
-            consumer
-            if host.endswith("/__init__.py")
-            else consumer.rpartition(".")[0]
-        )
-        for node in reads.imports:
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == module:
-                        aliases[alias.asname or alias.name] = ""
-            else:
-                parts = package.split(".")
-                if node.level:
-                    owner = ".".join(
-                        parts[: len(parts) - node.level + 1]
-                        + ([node.module] if node.module else [])
-                    )
-                else:
-                    owner = node.module
-                for alias in node.names:
-                    if owner == module and alias.name in {
-                        name.split(".", 1)[0] for name in bindings
-                    }:
-                        aliases[alias.asname or alias.name] = alias.name
-                    if f"{owner}.{alias.name}" == module:
-                        aliases[alias.asname or alias.name] = ""
-        if shares:
-            inherited.setdefault(host, {}).update(aliases)
+        aliases.update(_import_aliases(path, reads, module, bindings))
         starts = set(aliases)
         if module in aliases:
             starts.update(reads.by_root)  # `import a.b.module` is read as a.b.module.name
