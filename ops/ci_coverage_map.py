@@ -1405,7 +1405,8 @@ def select(cov_map: dict, rel: str, base: str, head: str) -> Selection | None:
             entry = cov_map["files"].get(path, {}).get(name, [])
             measured = {cov_map["tests"][i] for i in entry if i != SHARED}
             tests.update(measured)
-            shared_only |= SHARED in entry and not measured
+            # One direct test says nothing about the tests that only need this code to have run at import or in setup.
+            shared_only |= SHARED in entry
             if entry:
                 continue
             # A valid diff can name functions added since the nightly, and an
@@ -1441,6 +1442,49 @@ def select(cov_map: dict, rel: str, base: str, head: str) -> Selection | None:
         if Path(path).name.startswith("test_") and path in sources and not named.isdisjoint(sources[path][1])
     )
     return Selection(tests, declarations, shared_only, frozenset(static_paths))
+
+
+_READS_TEXT = re.compile(r"\bgetsource(?:lines|file)?\b|\bread_text\b|\bread_bytes\b|\bopen\(|\bast\.parse\b")
+_WALKS = re.compile(r"\brglob\(|\.glob\(|\biglob\(|\bos\.walk\(|\biterdir\(")
+
+
+@functools.lru_cache(maxsize=4)
+def _text_reading_tests(commit: str) -> tuple[frozenset[str], dict[str, tuple[str, frozenset[str]]]]:
+    """Tests that read source as text: those that search a whole tree, and the text and imports of the others."""
+    roots = {part for source in settings().sources for part in (source.split("/")[0], source.split("/")[-1])}
+    tree = re.compile(rf"""["'/](?:{"|".join(map(re.escape, sorted(roots)))})["'/]""")
+    walkers, others = set(), {}
+    for path, (text, _) in _sources(commit).items():
+        if not (settings().is_test(path) and Path(path).name.startswith("test_") and _READS_TEXT.search(text)):
+            continue
+        # A test that follows import statements reads files it names nowhere.
+        if (_WALKS.search(text) and tree.search(text)) or ("ast.parse" in text and "ast.Import" in text):
+            walkers.add(path)
+            continue
+        names = set(re.findall(r"""["']([A-Za-z_]\w*(?:\.\w+)+)""", text))
+        for node in ast.walk(_tree(text)):
+            if isinstance(node, ast.Import):
+                names.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names.add(node.module)
+                names.update(f"{node.module}.{alias.name}" for alias in node.names)
+        others[path] = text, frozenset(names)
+    return frozenset(walkers), others
+
+
+def text_readers(rel: str, head: str) -> set[str]:
+    """Tests at `head` that can read `rel` as text (a scan, `inspect.getsource`), which no recording shows.
+
+    Principle: this is worked out from the tests themselves. A list kept by hand misses the next such test, and a PR
+    then goes green on a change that test refuses. Every repository adds these to whatever `select` answers.
+    """
+    walkers, others = _text_reading_tests(_git("rev-parse", "--verify", f"{head}^{{commit}}").strip())
+    modules = {settings().source_module(rel), settings().source_module(settings().host(rel))} - {None}
+    name = Path(rel).name
+    return walkers | {
+        path for path, (text, names) in others.items()
+        if (name != "__init__.py" and name in text) or modules & names
+    }
 
 
 def _defined_test_targets(source: str) -> set[str]:

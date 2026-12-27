@@ -448,3 +448,44 @@ def test_a_test_newer_than_the_map_is_selected_when_it_names_the_change(nightly,
         }
     finally:
         git(root, "reset", "-q", "--hard", base)
+
+
+def test_a_test_that_reads_source_as_text_is_found_without_a_list(tmp_path):
+    # intent: no recording shows a scan or inspect.getsource; hand lists missed 30 such links in one review.
+    # sabotage: drop the walkers, the file name, or the imported module.
+    root = tmp_path.resolve()
+    git(root, "init", "-q")
+    head = commit(root, {
+        "scripts/ci/coverage-map.json": json.dumps(SETTINGS),
+        "src/demo/core.py": "def used():\n    return 1\n",
+        "src/demo/other.py": "",
+        "tests/test_scan.py": "from pathlib import Path\n\n\ndef test_scan():\n    assert [p.read_text() for p in Path('src').rglob('*.py')]\n",
+        "tests/test_follow.py": "import ast\n\n\ndef test_follow(path):\n    assert [n for n in ast.walk(ast.parse(path)) if isinstance(n, ast.Import)]\n",
+        "tests/test_body.py": "import inspect\n\nfrom demo.core import used\n\n\ndef test_body():\n    assert 'return' in inspect.getsource(used)\n",
+        "tests/test_name.py": "def test_name():\n    assert open('src/demo/core.py').read()\n",
+        "tests/test_fixture.py": "from pathlib import Path\n\n\ndef test_fixture():\n    assert Path('tests/data').rglob('*.json') and open('x')\n",
+        "tests/test_calls.py": "from demo.core import used\n\n\ndef test_calls():\n    assert used()\n",
+    })
+    module = load(root)
+    scans = {"tests/test_scan.py", "tests/test_follow.py"}
+    assert module.text_readers("src/demo/core.py", head) == scans | {"tests/test_body.py", "tests/test_name.py"}
+    assert module.text_readers("src/demo/other.py", head) == scans
+
+
+def test_code_that_also_runs_at_import_is_shared_even_with_a_direct_test(nightly, monkeypatch, tmp_path):
+    # intent: one direct test of a registrar says nothing about the tests that need it to have run at import.
+    # sabotage: `SHARED in entry and not measured`.
+    root, base, shard = nightly
+    module = load(root)
+    registry(monkeypatch, module, {1: (4 * 3600, shard)})
+    cov_map = module.fetch(1, tmp_path / "map.json")
+    core = (root / "src/demo/core.py").read_text()
+    head = commit(root, {"src/demo/core.py": core.replace("return 1", "return 5")})
+    entry = cov_map["files"]["src/demo/core.py"]["used"]
+    try:
+        assert not module.select(cov_map, "src/demo/core.py", base, head).shared_only
+        cov_map["files"]["src/demo/core.py"]["used"] = [module.SHARED, *entry]
+        found = module.select(cov_map, "src/demo/core.py", base, head)
+        assert found.shared_only and found.tests
+    finally:
+        git(root, "reset", "-q", "--hard", base)
