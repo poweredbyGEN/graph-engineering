@@ -362,6 +362,17 @@ def test_selection_follows_what_a_change_can_reach(nightly, monkeypatch, tmp_pat
     ):
         selected = changed(old, new)
         assert (selected and selected.tests) == tests, new
+    # HEAD can move: its files are never remembered under that name. Odd files elsewhere do not stop the search.
+    assert set(module._readers("HEAD", "src/demo/core.py", {"ORDER"})) == {"src/demo/reuse.py"}
+    commit(root, {"tests/test_new.py": "from demo import core\n\n\ndef test_new():\n    assert core.ORDER\n"})
+    (root / "tests/latin.py").write_bytes(b"# caf\xe9\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "latin")
+    assert set(module._readers("HEAD", "src/demo/core.py", {"ORDER"})) == {"src/demo/reuse.py", "tests/test_new.py"}
+    git(root, "reset", "-q", "--hard", base)
+    for path, ref in (("scripts/helper.py", base), ("src/demo/core.py", "0" * 40)):
+        with pytest.raises(module.CoverageMapError):
+            module.select(cov_map, path, ref, ref)
     # A new module takes the short way only while loading it just binds names.
     for text, binds in (("SEED = frozenset({1})\n", True), ("import custom_hooks\n\nSEED = 1\n", False)):
         head = commit(root, {"src/demo/fresh.py": text})

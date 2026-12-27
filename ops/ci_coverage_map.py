@@ -488,7 +488,7 @@ def _readers(
     module = settings().source_module(rel)
     if module is None:
         _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{rel} is not a measured source")
-    sources = _sources(REPO_ROOT, ref)
+    sources = _sources(ref)
     if rel not in sources:
         _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{ref}:{rel}")
     source, _ = sources[rel]
@@ -1139,13 +1139,21 @@ def _git(*args: str) -> str | None:
 _blobs: dict[str, tuple[str, frozenset[str]]] = {}
 
 
-@functools.lru_cache(maxsize=None)
-def _sources(root: Path, commit: str) -> dict[str, tuple[str, frozenset[str]]]:
+def _sources(ref: str) -> dict[str, tuple[str, frozenset[str]]]:
+    # HEAD can move; a commit id cannot, so only its files are kept in memory.
+    commit = ref if re.fullmatch(r"[0-9a-f]{40}", ref) else _git("rev-parse", "--verify", f"{ref}^{{commit}}")
+    if commit is None:
+        _fail("CI_COVERAGE_DIFF_UNAVAILABLE", ref)
+    return _load_sources(REPO_ROOT, commit.strip(), (*settings().sources, *settings().tests))
+
+
+@functools.lru_cache(maxsize=4)
+def _load_sources(root: Path, commit: str, directories: tuple[str, ...]) -> dict[str, tuple[str, frozenset[str]]]:
     """Every Python source and test at one full commit id: path -> (text, its words).
 
     Two git calls load the whole commit. A git grep per changed name took over 30 s for many names with a short one.
     """
-    listing = _git("ls-tree", "-r", "-z", commit, "--", *settings().sources, *settings().tests)
+    listing = _git("ls-tree", "-r", "-z", commit, "--", *directories)
     if listing is None:
         _fail("CI_COVERAGE_DIFF_UNAVAILABLE", commit)
     # Regular files only: no symlinks or submodules.
@@ -1155,14 +1163,16 @@ def _sources(root: Path, commit: str) -> dict[str, tuple[str, frozenset[str]]]:
         if path.endswith(".py") and meta.startswith("100")
     }
     missing = sorted(set(blobs.values()) - _blobs.keys())
-    out = subprocess.run(
+    result = subprocess.run(
         ["git", "cat-file", "--batch"],
         cwd=root,
         input="".join(f"{blob}\n" for blob in missing).encode(),
         capture_output=True,
-        check=True,
         timeout=60,
-    ).stdout
+    )
+    if result.returncode != 0:
+        _fail("CI_COVERAGE_DIFF_UNAVAILABLE", f"{commit}: {result.stderr.decode(errors='replace').strip()}")
+    out = result.stdout
     at = 0
     for blob in missing:
         end = out.index(b"\n", at)
@@ -1170,6 +1180,8 @@ def _sources(root: Path, commit: str) -> dict[str, tuple[str, frozenset[str]]]:
         if header[1] != b"blob":
             _fail("CI_COVERAGE_DIFF_UNAVAILABLE", f"{commit}: {blob} not a blob")
         size = int(header[2])
+        if len(out) < end + size + 2:
+            _fail("CI_COVERAGE_DIFF_UNAVAILABLE", f"{commit}: {blob} cut short")
         text = out[end + 1 : end + 1 + size].decode(errors="replace")
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         _blobs[blob] = text, frozenset(re.findall(r"\w+", text))
@@ -1178,7 +1190,7 @@ def _sources(root: Path, commit: str) -> dict[str, tuple[str, frozenset[str]]]:
 
 
 def _source(commit: str, path: str) -> str | None:
-    return _sources(REPO_ROOT, commit).get(path, (None,))[0]
+    return _sources(commit).get(path, (None,))[0]
 
 
 @functools.lru_cache(maxsize=4096)
@@ -1281,8 +1293,8 @@ def changed_meaning(before: str, after: str, old: set[int], new: set[int]) -> tu
 
 def select(cov_map: dict, rel: str, base: str, head: str) -> Selection | None:
     """Select measured blocks; None explicitly marks an import-time effect."""
-    # HEAD can move; a commit id cannot, so its files are safe to keep in memory.
-    base, head = ((_git("rev-parse", ref) or ref).strip() for ref in (base, head))
+    if settings().source_module(rel) is None:
+        _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{rel} is not a measured source")
     snapshots = [_source(ref, rel) for ref in (base, head)]
     old, new = changed_lines(base, head, rel)
     if snapshots[0] is not None and snapshots[1] is not None:
