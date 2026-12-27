@@ -488,9 +488,10 @@ def _readers(
     module = settings().source_module(rel)
     if module is None:
         _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{rel} is not a measured source")
-    source = _git("show", f"{ref}:{rel}")
-    if source is None:
+    sources = _sources(REPO_ROOT, ref)
+    if rel not in sources:
         _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{ref}:{rel}")
+    source, _ = sources[rel]
     # Follow aliases and computed values as declarations themselves. Their
     # readers, including import aliases in other files, own the original change.
     derived = []
@@ -538,27 +539,6 @@ def _readers(
             break
         bindings.update(additional)
     names = {name.rsplit(".", 1)[-1] for name in bindings}
-    result = subprocess.run(
-        [
-            "git",
-            "grep",
-            "-l",
-            "-z",
-            "-w",
-            "-F",
-            *(arg for name in sorted(names) for arg in ("-e", name)),
-            ref,
-            "--",
-            *settings().sources,
-            *settings().tests,
-        ],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    if result.returncode not in (0, 1):
-        _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{ref}:{rel}")
     readers: dict[str, set[str]] = {}
     members = {binding.rsplit(".", 1)[1] for binding in bindings if "." in binding}
     # A common name matches hundreds of files that cannot mean this one: without an import that names the module, and
@@ -566,18 +546,10 @@ def _readers(
     # (`from . import value`).
     mentions = {module.rpartition(".")[2], *members}
     is_package = rel.endswith("/__init__.py")
-    matches = result.stdout.split("\0")
-    _read_ahead(ref, [m.removeprefix(f"{ref}:") for m in matches if m.endswith(".py")])
-    for match in matches:
-        if not match:
+    for path, (source, words) in sources.items():
+        if names.isdisjoint(words):
             continue
-        path = match.removeprefix(f"{ref}:")
-        if not path.endswith(".py"):
-            continue
-        source = _git("show", f"{ref}:{path}")
-        if source is None:
-            _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{ref}:{path}")
-        if path != rel and not is_package and not any(word in source for word in mentions):
+        if path != rel and not is_package and mentions.isdisjoint(words):
             continue
         tree = _tree(source)
         reads = _reads(source)
@@ -1157,48 +1129,56 @@ def load(path: Path = MAP_PATH) -> dict:
     return value
 
 
-_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}:")
-_git_answers: dict[tuple[Path, tuple[str, ...]], str] = {}
-
-
 def _git(*args: str) -> str | None:
-    # One file at one full commit id never changes, and one selection asks for the same file hundreds of times. Every
-    # other question (diffs, merge bases, moving refs) and every failure (an object not fetched yet) is asked again.
-    key = (REPO_ROOT, args)
-    fixed = len(args) == 2 and args[0] == "show" and bool(_FULL_SHA_RE.match(args[1]))
-    if fixed and key in _git_answers:
-        return _git_answers[key]
     result = subprocess.run(
         ["git", *args], cwd=REPO_ROOT, text=True, capture_output=True, timeout=60
     )
-    if result.returncode != 0:
-        return None
-    if fixed:
-        _git_answers[key] = result.stdout
-    return result.stdout
+    return result.stdout if result.returncode == 0 else None
 
 
-def _read_ahead(ref: str, paths: list[str]) -> None:
-    """Read many files of one commit in one process, for the `_git("show", ...)` calls that follow."""
-    names = [f"{ref}:{path}" for path in paths if (REPO_ROOT, ("show", f"{ref}:{path}")) not in _git_answers]
-    if not names or not _FULL_SHA_RE.match(names[0]):
-        return
+_blobs: dict[str, tuple[str, frozenset[str]]] = {}
+
+
+@functools.lru_cache(maxsize=None)
+def _sources(root: Path, commit: str) -> dict[str, tuple[str, frozenset[str]]]:
+    """Every Python source and test at one full commit id: path -> (text, its words).
+
+    Two git calls load the whole commit. A git grep per changed name took over 30 s for many names with a short one.
+    """
+    listing = _git("ls-tree", "-r", "-z", commit, "--", *settings().sources, *settings().tests)
+    if listing is None:
+        _fail("CI_COVERAGE_DIFF_UNAVAILABLE", commit)
+    # Regular files only: no symlinks or submodules.
+    blobs = {
+        path: meta.split()[2]
+        for meta, path in (row.split("\t", 1) for row in listing.split("\0") if row)
+        if path.endswith(".py") and meta.startswith("100")
+    }
+    missing = sorted(set(blobs.values()) - _blobs.keys())
     out = subprocess.run(
-        ["git", "cat-file", "--batch"], cwd=REPO_ROOT, input="\n".join(names).encode() + b"\n",
-        capture_output=True, timeout=60, check=True,
+        ["git", "cat-file", "--batch"],
+        cwd=root,
+        input="".join(f"{blob}\n" for blob in missing).encode(),
+        capture_output=True,
+        check=True,
+        timeout=60,
     ).stdout
     at = 0
-    for name in names:
+    for blob in missing:
         end = out.index(b"\n", at)
         header = out[at:end].split()
-        at = end + 1
-        if header[-1] == b"missing":
-            continue
-        size = int(header[-1])
-        # The same newline handling as the text mode of `_git`.
-        text = out[at : at + size].decode().replace("\r\n", "\n").replace("\r", "\n")
-        _git_answers[REPO_ROOT, ("show", name)] = text
-        at += size + 1
+        if header[1] != b"blob":
+            _fail("CI_COVERAGE_DIFF_UNAVAILABLE", f"{commit}: {blob} not a blob")
+        size = int(header[2])
+        text = out[end + 1 : end + 1 + size].decode(errors="replace")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        _blobs[blob] = text, frozenset(re.findall(r"\w+", text))
+        at = end + size + 2
+    return {path: _blobs[blob] for path, blob in blobs.items()}
+
+
+def _source(commit: str, path: str) -> str | None:
+    return _sources(REPO_ROOT, commit).get(path, (None,))[0]
 
 
 @functools.lru_cache(maxsize=4096)
@@ -1301,7 +1281,9 @@ def changed_meaning(before: str, after: str, old: set[int], new: set[int]) -> tu
 
 def select(cov_map: dict, rel: str, base: str, head: str) -> Selection | None:
     """Select measured blocks; None explicitly marks an import-time effect."""
-    snapshots = [_git("show", f"{ref}:{rel}") for ref in (base, head)]
+    # HEAD can move; a commit id cannot, so its files are safe to keep in memory.
+    base, head = ((_git("rev-parse", ref) or ref).strip() for ref in (base, head))
+    snapshots = [_source(ref, rel) for ref in (base, head)]
     old, new = changed_lines(base, head, rel)
     if snapshots[0] is not None and snapshots[1] is not None:
         old, new = changed_meaning(snapshots[0], snapshots[1], old, new)
@@ -1388,7 +1370,7 @@ def select(cov_map: dict, rel: str, base: str, head: str) -> Selection | None:
             }
             readers_found = False
             for ref in (base, head):
-                if _git("show", f"{ref}:{path}") is None:
+                if _source(ref, path) is None:
                     continue
                 readers = _readers(ref, path, {name})
                 if readers is None:
