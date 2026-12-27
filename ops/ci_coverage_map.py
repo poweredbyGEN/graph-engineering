@@ -600,7 +600,22 @@ def _readers(
         aliases = (
             {name: name for name in bindings if "." not in name} if host == home else dict(inherited.get(host, {}))
         )
-        aliases.update(_import_aliases(path, reads, module, bindings))
+        own = _import_aliases(path, reads, module, bindings)
+        aliases.update(own)
+        if host != home and settings().source_module(path) is not None:
+            # An imported name is also a name of the importing module, and others read it from there.
+            passed = {
+                alias + binding.removeprefix(name)
+                for alias, name in own.items()
+                if name
+                for binding in bindings
+                if binding == name or binding.startswith(name + ".")
+            }
+            consumers = _readers(ref, path, passed, visited) if passed else {}
+            if consumers is None:
+                return None
+            for target, read_blocks in consumers.items():
+                readers.setdefault(target, set()).update(read_blocks)
         starts = set(aliases)
         if module in aliases:
             starts.update(reads.by_root)  # `import a.b.module` is read as a.b.module.name
@@ -638,6 +653,9 @@ def _readers(
                 readers.setdefault(path, set())
                 continue
             block = _innermost(spans, node.lineno)
+            if block is not None and node.lineno in _header_lines(source) and _declaration_lines(source, {node.lineno}) is None:
+                # A decorator that runs code reads the annotations and defaults of its function while the module loads.
+                return None
             if block is None:
                 if path == rel and any(
                     targets <= bindings and first <= node.lineno <= last
@@ -698,6 +716,7 @@ def _rel_source(path: str) -> str | None:
     return None
 
 
+@functools.lru_cache(maxsize=4096)
 def _header_lines(source: str) -> set[int]:
     """Decorator and def lines of every function: they run once at import, outside any test."""
     lines: set[int] = set()
@@ -1410,6 +1429,17 @@ def select(cov_map: dict, rel: str, base: str, head: str) -> Selection | None:
             if not readers_found and not known_block:
                 static_paths.add(path)
     tests = _reconcile_nodes(tests, cov_map["source_commit"], head)
+    # The map knows no test written since it was recorded: one that names this module or a changed function may run it.
+    newer = _git("diff", "--name-only", "--no-renames", cov_map["source_commit"], head, "--", *settings().tests)
+    if newer is None:
+        _fail("CI_COVERAGE_DIFF_UNAVAILABLE", f"{cov_map['source_commit']}..{head}")
+    module = settings().source_module(settings().host(rel)) or rel
+    named = {module.rpartition(".")[2], Path(rel).stem, *(name.rpartition(".")[2] for name in changed[rel])}
+    sources = _sources(head)
+    tests.update(
+        path for path in newer.splitlines()
+        if Path(path).name.startswith("test_") and path in sources and not named.isdisjoint(sources[path][1])
+    )
     return Selection(tests, declarations, shared_only, frozenset(static_paths))
 
 
@@ -1431,7 +1461,7 @@ def _reconcile_nodes(tests: set[str], source_commit: str, head: str) -> set[str]
     # last nightly coverage map, reconcile stale node IDs against the current test AST so
     # PR shards never fail pytest collection with 'ERROR: not found' (and widen modified
     # parametrized tests to their function node so all current variants run).
-    changed_raw = _git("diff", "--name-only", source_commit, head, "--", *settings().tests)
+    changed_raw = _git("diff", "--name-only", "--no-renames", source_commit, head, "--", *settings().tests)
     if not changed_raw:
         return tests
     changed_files = set(changed_raw.splitlines())

@@ -404,3 +404,47 @@ def test_files_run_in_one_namespace_are_read_as_one_module(tmp_path):
         "tests/test_host.py": set(),
     }
     assert module._readers(head, "src/demo/values.py", {"WIDTH"}) == {"src/demo/parts/a_first.py": {"early"}}
+
+
+def test_readers_are_found_behind_a_second_module_and_in_a_running_decorator(tmp_path):
+    # intent: a name imported by a second module is read from there too; a decorator that runs code reads its function's
+    # annotations while the module loads, so such a reader means every importer.
+    # sabotage: drop the `passed` names, or the header check.
+    root = tmp_path.resolve()
+    git(root, "init", "-q")
+    head = commit(root, {
+        "scripts/ci/coverage-map.json": json.dumps(SETTINGS),
+        "src/demo/__init__.py": "from .values import WIDTH as wide\n",
+        "src/demo/values.py": "WIDTH = 9\nLABEL = 'a'\nPLAIN = 'b'\n",
+        "src/demo/facade.py": "from . import wide\n",
+        "src/demo/tools.py": "from .app import tool\nfrom .values import LABEL, PLAIN\n\n\n@tool(LABEL)\ndef run():\n    return 1\n\n\ndef call(a: PLAIN):\n    return a\n",
+        "src/demo/use.py": "from demo import facade\n\n\ndef used():\n    return facade.wide\n",
+        "tests/test_wide.py": "from demo import wide\n\n\ndef test_wide():\n    assert wide == 9\n",
+    })
+    module = load(root)
+    assert module._readers(head, "src/demo/values.py", {"WIDTH"}) == {
+        "src/demo/use.py": {"used"}, "tests/test_wide.py": set(),
+    }
+    assert module._readers(head, "src/demo/values.py", {"LABEL"}) is None
+    assert module._readers(head, "src/demo/values.py", {"PLAIN"}) == {"src/demo/tools.py": {"call"}}
+
+
+def test_a_test_newer_than_the_map_is_selected_when_it_names_the_change(nightly, monkeypatch, tmp_path):
+    # intent: the nightly never saw a test added since; it runs when it names the changed module.
+    # sabotage: drop the `newer` files.
+    root, base, shard = nightly
+    module = load(root)
+    registry(monkeypatch, module, {1: (4 * 3600, shard)})
+    cov_map = module.fetch(1, tmp_path / "map.json")
+    before = commit(root, {
+        "tests/test_added.py": "from demo.core import used\n\n\ndef test_added():\n    assert used()\n",
+        "tests/test_unrelated.py": "def test_unrelated():\n    assert True\n",
+    })
+    core = (root / "src/demo/core.py").read_text()
+    head = commit(root, {"src/demo/core.py": core.replace("return 1", "return 5")})
+    try:
+        assert module.select(cov_map, "src/demo/core.py", before, head).tests == {
+            "tests/test_core.py::test_used", "tests/test_added.py",
+        }
+    finally:
+        git(root, "reset", "-q", "--hard", base)
