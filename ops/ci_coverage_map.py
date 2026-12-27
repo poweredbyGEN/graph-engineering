@@ -77,6 +77,13 @@ class Settings(NamedTuple):
     package: str  # Gitea generic package under GEN, e.g. "gen-mcp-server-coverage"
     sources: dict[str, str]  # source directory -> import name, e.g. {"src/gen_mcp_server": "gen_mcp_server"}
     tests: tuple[str, ...]  # test roots, e.g. ("tests", "contracts/tests")
+    # Optional: a module that runs a directory's files inside its own namespace, {"src/app/server.py": "src/app/parts"}.
+    # They read each other's names, and whatever any of them imports, without an import of their own.
+    shared: dict[str, str] = {}
+
+    def host(self, rel: str) -> str:
+        """The module whose namespace this file's names live in: itself, except for the parts of a shared module."""
+        return next((host for host, parts in self.shared.items() if rel.startswith(parts + "/")), rel)
 
     def source_module(self, rel: str) -> str | None:
         """Import name of one measured source file, or None when the path is not measured source."""
@@ -107,18 +114,20 @@ def settings() -> Settings:
         _fail("CI_COVERAGE_SETTINGS_INVALID", str(SETTINGS_PATH))
     if (
         not isinstance(value, dict)
-        or value.keys() != {"package", "sources", "tests"}
+        or value.keys() - {"shared"} != {"package", "sources", "tests"}
+        or not isinstance(value.get("shared", {}), dict)
         or not isinstance(value["sources"], dict)
         or not isinstance(value["tests"], list)
         or not value["sources"]
         or not value["tests"]
         or not all(
             isinstance(name, str) and re.fullmatch(r"[\w.-]+(/[\w.-]+)*", name) and ".." not in name
-            for name in [value["package"], *value["sources"], *value["sources"].values(), *value["tests"]]
+            for name in [value["package"], *value["sources"], *value["sources"].values(), *value["tests"],
+                         *value.get("shared", {}), *value.get("shared", {}).values()]
         )
     ):
         _fail("CI_COVERAGE_SETTINGS_INVALID", "expected package, sources {directory: module} and tests [directory]")
-    return Settings(value["package"], value["sources"], tuple(value["tests"]))
+    return Settings(value["package"], value["sources"], tuple(value["tests"]), value.get("shared", {}))
 
 
 # ---------------------------------------------------------------- functions
@@ -485,7 +494,8 @@ def _readers(
     if key in visited:
         return {}
     visited.add(key)
-    module = settings().source_module(rel)
+    home = settings().host(rel)
+    module = settings().source_module(home)
     if module is None:
         _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{rel} is not a measured source")
     sources = _sources(ref)
@@ -546,22 +556,27 @@ def _readers(
     # (`from . import value`).
     mentions = {module.rpartition(".")[2], *members}
     is_package = rel.endswith("/__init__.py")
-    for path, (source, words) in sources.items():
-        if names.isdisjoint(words):
+    inherited: dict[str, dict[str, str]] = {}
+    # A shared module's own file comes first: its parts see the names it imports.
+    for path in sorted(sources, key=lambda path: (settings().host(path) != path, path)):
+        source, words = sources[path]
+        host = settings().host(path)
+        shares = host in settings().shared
+        if names.isdisjoint(words) and not inherited.get(host):
             continue
-        if path != rel and not is_package and mentions.isdisjoint(words):
+        if host != home and not is_package and mentions.isdisjoint(words) and not inherited.get(host):
             continue
         tree = _tree(source)
         reads = _reads(source)
         aliases = (
-            {name: name for name in bindings if "." not in name} if path == rel else {}
+            {name: name for name in bindings if "." not in name} if host == home else dict(inherited.get(host, {}))
         )
-        consumer = settings().source_module(path) or path.removesuffix(".py").replace(
+        consumer = settings().source_module(host) or path.removesuffix(".py").replace(
             "/", "."
         ).removesuffix(".__init__")
         package = (
             consumer
-            if path.endswith("/__init__.py")
+            if host.endswith("/__init__.py")
             else consumer.rpartition(".")[0]
         )
         for node in reads.imports:
@@ -585,6 +600,8 @@ def _readers(
                         aliases[alias.asname or alias.name] = alias.name
                     if f"{owner}.{alias.name}" == module:
                         aliases[alias.asname or alias.name] = ""
+        if shares:
+            inherited.setdefault(host, {}).update(aliases)
         starts = set(aliases)
         if module in aliases:
             starts.update(reads.by_root)  # `import a.b.module` is read as a.b.module.name
