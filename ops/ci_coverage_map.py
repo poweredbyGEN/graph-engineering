@@ -1515,7 +1515,9 @@ def _reconcile_nodes(tests: set[str], source_commit: str, head: str) -> set[str]
     reconciled: set[str] = set()
     for node in tests:
         if "::" not in node:
-            reconciled.add(node)
+            # A test file that read a changed name before this change may be deleted by it: nothing is left to run.
+            if node not in changed_files or _source(head, node) is not None:
+                reconciled.add(node)
             continue
         rel_test, item = node.split("::", 1)
         if rel_test not in changed_files:

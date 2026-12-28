@@ -489,3 +489,81 @@ def test_code_that_also_runs_at_import_is_shared_even_with_a_direct_test(nightly
         assert found.shared_only and found.tests
     finally:
         git(root, "reset", "-q", "--hard", base)
+
+
+def test_tests_that_are_gone_or_changed_since_the_map_never_stop_collection(tmp_path):
+    # intent: a test that main deleted or gave new parameters after the nightly must not fail a PR as "not found".
+    # sabotage: keep every whole-file entry, or keep the old parameter's node.
+    git(tmp_path, "init", "-q")
+    base = commit(tmp_path, {
+        "scripts/ci/coverage-map.json": json.dumps(SETTINGS),
+        "tests/test_changed.py": "def test_param(a):\n    pass\n\n\ndef test_kept():\n    pass\n\n\ndef test_deleted():\n    pass\n",
+        "tests/test_removed.py": "def test_gone():\n    pass\n",
+        "tests/test_edited.py": "A = 1\n",
+    })
+    git(tmp_path, "rm", "-q", "tests/test_removed.py")
+    head = commit(tmp_path, {
+        "tests/test_changed.py": "def test_param(a, b):\n    pass\n\n\ndef test_kept():\n    pass\n",
+        "tests/test_edited.py": "A = 2\n",
+    })
+    kept = {"tests/test_edited.py", "tests/test_reader.py", "tests/test_changed.py::test_kept", "tests/test_same.py::test_exact[id]"}
+    stale = {"tests/test_changed.py::test_deleted", "tests/test_changed.py::test_param[old]", "tests/test_removed.py::test_gone",
+             "tests/test_removed.py"}
+    assert load(tmp_path)._reconcile_nodes(kept | stale, base, head) == kept | {"tests/test_changed.py"}
+
+
+@pytest.mark.parametrize("status, calls", [(504, 3), (404, 1)])
+def test_a_server_error_is_repeated_and_a_refusal_is_not(nightly, monkeypatch, status, calls):
+    # intent: one gateway 504 failed a whole PR run before any test ran. sabotage: a single attempt, or repeat a 404.
+    module = load(nightly[0])
+    monkeypatch.setattr(module, "_token", lambda: "t")
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
+    seen = []
+
+    def urlopen(request, timeout):
+        seen.append(request.full_url)
+        if len(seen) == 3:
+            return io.BytesIO(b"ok")
+        raise module.urllib.error.HTTPError(request.full_url, status, "refused", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(module.urllib.request, "urlopen", urlopen)
+    if status == 404:
+        with pytest.raises(module.urllib.error.HTTPError):
+            module._get("https://example.invalid/x")
+    else:
+        assert module._get("https://example.invalid/x") == b"ok"
+    assert len(seen) == calls
+
+
+@pytest.mark.parametrize("counts, wanted, error", [
+    ([None, None], 2, None),
+    ([2, 2], 9, None),
+    ([2, 3], 2, "CI_COVERAGE_MAP_INCOMPLETE"),
+    ([2, None], 2, "CI_COVERAGE_MAP_INCOMPLETE"),
+    ([0], 1, "CI_COVERAGE_MAP_INVALID"),
+])
+def test_a_map_is_read_whole_or_refused(nightly, monkeypatch, tmp_path, counts, wanted, error):
+    # intent: the shard count stamped by the nightly wins over the caller's, and a map with a shard missing or from
+    # another split is never used. sabotage: trust the caller's count, or skip the mismatch check.
+    module = load(nightly[0])
+    registry(monkeypatch, module, {5: (4 * 3600, b"")})
+    monkeypatch.delenv("CI_PIPELINE_CREATED", raising=False)
+    listing = module._get
+
+    def get(url):
+        if "/v1/packages/GEN?" in url:
+            return listing(url)
+        k = int(url.rsplit("shard-", 1)[1].split(".")[0])
+        record = {"schema_version": 2, "shard": k, "source_commit": "a" * 40, "files": {},
+                  "node_durations": {f"tests/test_{k}.py::test_x": [0.1, 0.2, 0.0]}}
+        if counts[k - 1] is not None:
+            record["shard_count"] = counts[k - 1]
+        return gzip.compress(json.dumps(record).encode())
+
+    monkeypatch.setattr(module, "_get", get)
+    if error is None:
+        assert len(module.fetch(wanted, tmp_path / "map.json")["node_durations"]) == 2
+    else:
+        with pytest.raises(module.CoverageMapError, match=error):
+            module.fetch(wanted, tmp_path / "map.json")
+        assert not (tmp_path / "map.json").exists()
