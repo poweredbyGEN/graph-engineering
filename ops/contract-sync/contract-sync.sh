@@ -430,6 +430,10 @@ regen_api_docs() { # <consumer-clone> <backend-clone> <mcp-clone> <mcp-sha>
     SKIP_REASON="scripts/sync-from-backend.mjs still requires retired config/creation_cards.yml removed by GEN-13591 (DB-backed /v1/contracts)"
     return 20
   fi
+  if ! grep -q -- '--backend' "$clone/scripts/sync-from-backend.mjs"; then
+    SKIP_REASON="scripts/sync-from-backend.mjs reads live /v1/contracts (api-docs-freshness.timer); offline --backend/--mcp-repo retired"
+    return 20
+  fi
   # The docs generator checks tool parity, so its offline snapshot precedes
   # the registry render. Both read the same immutable clone (GEN-8246).
   ( cd "$clone" && timeout "$REGEN_TIMEOUT" node scripts/update-mcp-tools-snapshot.mjs \
