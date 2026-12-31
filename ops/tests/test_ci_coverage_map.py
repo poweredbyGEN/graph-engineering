@@ -23,10 +23,12 @@ FILES = {
     "src/demo/core.py": "import os\n\nORDER = 7\nWIDTH = 9\n\n\ndef used():\n    return 1\n\n\ndef fails():\n    return 2\n\n\ndef unused():\n    return 3\n\n\ndef rewrapped(names=frozenset()):\n    return names\n",
     "src/demo/late.py": "from demo import core\n\nROWS = tuple((core.ORDER,))\n\n\nclass Row:\n    span = core.WIDTH\n",
     "src/demo/reuse.py": "from .late import ROWS, Row\n\n\ndef rows():\n    return ROWS[0]\n\n\ndef span():\n    return Row.span\n",
+    "src/demo/prep.py": "def one_file():\n    return 1\n\n\ndef all_files():\n    return 2\n",
     "app/__init__.py": "",
     "app/store.py": "def save():\n    return 'saved'\n",
     "tests/test_core.py": "from demo import core\n\n\ndef test_used():\n    assert core.used() == 1\n\n\ndef test_red():\n    assert core.fails() == 0\n",
-    "tests/test_reuse.py": "from demo import reuse\n\n\ndef test_rows():\n    assert reuse.rows() == 7\n\n\ndef test_span():\n    assert reuse.span() == 9\n",
+    "tests/conftest.py": "import pytest\nfrom demo import prep\n\n\n@pytest.fixture(scope='session', autouse=True)\ndef for_all():\n    prep.all_files()\n",
+    "tests/test_reuse.py": "import pytest\nfrom demo import prep, reuse\n\n\n@pytest.fixture(scope='module', autouse=True)\ndef ready():\n    prep.one_file()\n\n\ndef test_rows():\n    assert reuse.rows() == 7\n\n\ndef test_span():\n    assert reuse.span() == 9\n",
     "contracts/tests/test_store.py": "from app import store\n\n\ndef test_save():\n    assert store.save() == 'saved'\n",
 }
 
@@ -470,6 +472,15 @@ def test_a_test_that_reads_source_as_text_is_found_without_a_list(tmp_path):
     scans = {"tests/test_scan.py", "tests/test_follow.py"}
     assert module.text_readers("src/demo/core.py", head) == scans | {"tests/test_body.py", "tests/test_name.py"}
     assert module.text_readers("src/demo/other.py", head) == scans
+
+
+def test_a_fixture_of_one_file_belongs_to_that_file(nightly):
+    # intent: what a module's fixture runs reaches every test of that file and no other; a session's reaches all.
+    # sabotage: record the module's fixture as shared, or against only the test that asked for it first.
+    root, _, shard = nightly
+    blocks = json.loads(gzip.decompress(shard))["files"]["src/demo/prep.py"]
+    assert blocks["one_file"] == ["tests/test_reuse.py::test_rows", "tests/test_reuse.py::test_span"]
+    assert blocks["all_files"] == [load(root).SHARED]
 
 
 def test_code_that_also_runs_at_import_is_shared_even_with_a_direct_test(nightly, monkeypatch, tmp_path):

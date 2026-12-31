@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import difflib
@@ -53,6 +54,7 @@ REPO_ROOT = Path.cwd().resolve()
 SETTINGS_PATH = REPO_ROOT / "scripts/ci/coverage-map.json"
 MAP_PATH = REPO_ROOT / ".ci-coverage-map.json"
 SHARED = -1
+WHOLE_FILE = "::*"  # a recording context only: `build` writes the tests of that file instead
 # Marks a module whose import-time state a change can alter; its own measured blocks stand for its behaviour.
 MODULE_STATE = "<module state>"
 SCHEMA_VERSION = 2
@@ -768,13 +770,16 @@ def _validate_durations(value: object) -> None:
         )
 
 
-def build_partial(data_files: list[Path], root: Path = REPO_ROOT) -> dict:
+def build_partial(data_files: list[Path], root: Path = REPO_ROOT, nodes: Iterable[str] = ()) -> dict:
     """Merge coverage data files into {file: {qualname: [pytest nodeids or SHARED]}}."""
     from coverage import CoverageData
 
     hits: dict[str, dict[str, set]] = {}
     spans: dict[str, list] = {}
     headers: dict[str, set[int]] = {}
+    ran: dict[str, set[str]] = {}
+    for node in nodes:
+        ran.setdefault(node.partition("::")[0] + WHOLE_FILE, set()).add(node)
     for data_file in data_files:
         data = CoverageData(basename=str(data_file))
         data.read()
@@ -799,9 +804,9 @@ def build_partial(data_files: list[Path], root: Path = REPO_ROOT) -> dict:
                 name = _innermost(spans[rel], line)
                 if name is None:
                     continue
-                per_file.setdefault(name, set()).update(
-                    context if context else SHARED for context in contexts
-                )
+                owners = per_file.setdefault(name, set())
+                for context in contexts:
+                    owners.update(ran.get(context, {SHARED}) if context.endswith(WHOLE_FILE) else {context or SHARED})
     return {
         rel: {name: sorted(owners, key=str) for name, owners in sorted(funcs.items())}
         for rel, funcs in sorted(hits.items())
@@ -900,8 +905,10 @@ def pytest_configure(config):
             if fixturedef.scope == "function":
                 yield
                 return
-            # Session/module/class/package fixtures serve many tests: record as shared.
-            cov.switch_context("")
+            # Session and package fixtures serve many files: shared. A module or class fixture serves the tests of one
+            # file, and marking it shared sent that file's setup to every test (393 of Hub's 683 shared functions).
+            one_file = fixturedef.scope in ("class", "module")
+            cov.switch_context(request.node.nodeid.partition("::")[0] + WHOLE_FILE if one_file else "")
             yield
             item = getattr(request, "_pyfuncitem", None)
             if item is not None:
@@ -1658,7 +1665,7 @@ def main(argv: list[str]) -> int:
             "source_commit": commit,
             "shard": shard,
             "shard_count": shard_count,
-            "files": build_partial(files, REPO_ROOT),
+            "files": build_partial(files, REPO_ROOT, durations),
         }
         out.write_bytes(gzip.compress(json.dumps(record).encode()))
         return 0
