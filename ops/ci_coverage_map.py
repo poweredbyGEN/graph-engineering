@@ -1196,12 +1196,30 @@ def _git(*args: str) -> str | None:
 _blobs: dict[str, tuple[str, frozenset[str]]] = {}
 
 
-def _sources(ref: str) -> dict[str, tuple[str, frozenset[str]]]:
-    # HEAD can move; a commit id cannot, so only its files are kept in memory.
+def _commit(ref: str) -> str:
+    """The full commit id. HEAD can move; a commit id cannot, so answers are only remembered under an id."""
     commit = ref if re.fullmatch(r"[0-9a-f]{40}", ref) else _git("rev-parse", "--verify", f"{ref}^{{commit}}")
     if commit is None:
         _fail("CI_COVERAGE_DIFF_UNAVAILABLE", ref)
-    return _load_sources(REPO_ROOT, commit.strip(), (*settings().sources, *settings().tests))
+    return commit.strip()
+
+
+def _sources(ref: str) -> dict[str, tuple[str, frozenset[str]]]:
+    return _load_sources(REPO_ROOT, _commit(ref), (*settings().sources, *settings().tests))
+
+
+@functools.lru_cache(maxsize=4096)
+def _functions_at(commit: str, path: str) -> frozenset[str]:
+    """Names of the functions one file had at one full commit id. Reads that file alone: a partial clone has no others."""
+    source = _git("show", f"{commit}:{path}")
+    return frozenset(name for _, _, name in function_spans(source)) if source is not None else frozenset()
+
+
+@functools.lru_cache(maxsize=4)
+def _changed_tests(since: str, commit: str) -> frozenset[str] | None:
+    """Test paths that differ between two full commit ids; None when git cannot say."""
+    changed = _git("diff", "--name-only", "--no-renames", since, commit, "--", *settings().tests)
+    return frozenset(changed.splitlines()) if changed is not None else None
 
 
 @functools.lru_cache(maxsize=4)
@@ -1271,15 +1289,6 @@ def changed_lines(base: str, head: str, rel: str) -> tuple[set[int], set[int]]:
             old.update(range(o_start, o_start + o_count))
             new.update(range(n_start, n_start + n_count))
     return old, new
-
-
-def only_binds_names(ref: str, rel: str) -> bool:
-    """Whether loading this file defines names and does nothing else, so only its readers can notice it."""
-    source = _git("show", f"{ref}:{rel}")
-    if source is None:
-        return False
-    everything = set(range(1, len(source.splitlines()) + 1))
-    return _declaration_lines(source, everything, set()) is not None
 
 
 def _node_lines(node: ast.stmt) -> set[int]:
@@ -1352,6 +1361,7 @@ def select(cov_map: dict, rel: str, base: str, head: str) -> Selection | None:
     """Select measured blocks; None explicitly marks an import-time effect."""
     if settings().source_module(rel) is None:
         _fail("CI_COVERAGE_UNMAPPED_DECLARATION", f"{rel} is not a measured source")
+    base, head = _commit(base), _commit(head)
     snapshots = [_source(ref, rel) for ref in (base, head)]
     old, new = changed_lines(base, head, rel)
     if snapshots[0] is not None and snapshots[1] is not None:
@@ -1434,10 +1444,7 @@ def select(cov_map: dict, rel: str, base: str, head: str) -> Selection | None:
             # A valid diff can name functions added since the nightly, and an
             # old replay can name functions retired since then. Follow the
             # name in the two diff trees before asking for module importers.
-            map_source = _git("show", f"{cov_map['source_commit']}:{path}")
-            known_block = map_source is not None and name in {
-                n for _, _, n in function_spans(map_source)
-            }
+            known_block = name in _functions_at(cov_map["source_commit"], path)
             readers_found = False
             for ref in (base, head):
                 if _source(ref, path) is None:
@@ -1453,14 +1460,14 @@ def select(cov_map: dict, rel: str, base: str, head: str) -> Selection | None:
                 static_paths.add(path)
     tests = _reconcile_nodes(tests, cov_map["source_commit"], head)
     # The map knows no test written since it was recorded: one that names this module or a changed function may run it.
-    newer = _git("diff", "--name-only", "--no-renames", cov_map["source_commit"], head, "--", *settings().tests)
+    newer = _changed_tests(cov_map["source_commit"], head)
     if newer is None:
         _fail("CI_COVERAGE_DIFF_UNAVAILABLE", f"{cov_map['source_commit']}..{head}")
     module = settings().source_module(settings().host(rel)) or rel
     named = {module.rpartition(".")[2], Path(rel).stem, *(name.rpartition(".")[2] for name in changed[rel])}
     sources = _sources(head)
     tests.update(
-        path for path in newer.splitlines()
+        path for path in newer
         if Path(path).name.startswith("test_") and path in sources and not named.isdisjoint(sources[path][1])
     )
     return Selection(tests, declarations, shared_only, frozenset(static_paths))
@@ -1500,7 +1507,7 @@ def text_readers(rel: str, head: str) -> set[str]:
     Principle: this is worked out from the tests themselves. A list kept by hand misses the next such test, and a PR
     then goes green on a change that test refuses. Every repository adds these to whatever `select` answers.
     """
-    walkers, others = _text_reading_tests(_git("rev-parse", "--verify", f"{head}^{{commit}}").strip())
+    walkers, others = _text_reading_tests(_commit(head))
     modules = {settings().source_module(rel), settings().source_module(settings().host(rel))} - {None}
     name = Path(rel).name
     return walkers | {
@@ -1509,6 +1516,7 @@ def text_readers(rel: str, head: str) -> set[str]:
     }
 
 
+@functools.lru_cache(maxsize=4096)
 def _defined_test_targets(source: str) -> set[str]:
     targets: set[str] = set()
     for node in _tree(source).body:
@@ -1527,13 +1535,10 @@ def _reconcile_nodes(tests: set[str], source_commit: str, head: str) -> set[str]
     # last nightly coverage map, reconcile stale node IDs against the current test AST so
     # PR shards never fail pytest collection with 'ERROR: not found' (and widen modified
     # parametrized tests to their function node so all current variants run).
-    changed_raw = _git("diff", "--name-only", "--no-renames", source_commit, head, "--", *settings().tests)
-    if not changed_raw:
-        return tests
-    changed_files = set(changed_raw.splitlines())
+    head = _commit(head)
+    changed_files = _changed_tests(source_commit, head)
     if not changed_files:
         return tests
-    ast_cache: dict[str, set[str] | None] = {}
     reconciled: set[str] = set()
     for node in tests:
         if "::" not in node:
@@ -1545,16 +1550,8 @@ def _reconcile_nodes(tests: set[str], source_commit: str, head: str) -> set[str]
         if rel_test not in changed_files:
             reconciled.add(node)
             continue
-        if rel_test not in ast_cache:
-            src = _git("show", f"{head}:{rel_test}")
-            ast_cache[rel_test] = (
-                _defined_test_targets(src) if src is not None else None
-            )
-        targets = ast_cache[rel_test]
-        if targets is None:
-            continue
-        base_item = item.split("[", 1)[0]
-        if base_item not in targets:
+        source = _source(head, rel_test)
+        if source is None or item.split("[", 1)[0] not in _defined_test_targets(source):
             continue
         # Emit the test file path (never an unmeasured function nodeid) when a
         # parametrized test file changed since the nightly, so sharding uses the

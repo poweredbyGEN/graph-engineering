@@ -375,11 +375,6 @@ def test_selection_follows_what_a_change_can_reach(nightly, monkeypatch, tmp_pat
     for path, ref in (("scripts/helper.py", base), ("src/demo/core.py", "0" * 40)):
         with pytest.raises(module.CoverageMapError):
             module.select(cov_map, path, ref, ref)
-    # A new module takes the short way only while loading it just binds names.
-    for text, binds in (("SEED = frozenset({1})\n", True), ("import custom_hooks\n\nSEED = 1\n", False)):
-        head = commit(root, {"src/demo/fresh.py": text})
-        assert module.only_binds_names(head, "src/demo/fresh.py") is binds
-        git(root, "reset", "-q", "--hard", base)
 
 
 def test_files_run_in_one_namespace_are_read_as_one_module(tmp_path):
@@ -433,7 +428,8 @@ def test_readers_are_found_behind_a_second_module_and_in_a_running_decorator(tmp
 
 def test_a_test_newer_than_the_map_is_selected_when_it_names_the_change(nightly, monkeypatch, tmp_path):
     # intent: the nightly never saw a test added since; it runs when it names the changed module.
-    # sabotage: drop the `newer` files.
+    # A PR changes hundreds of files, so each one may ask git only for its own changed lines.
+    # sabotage: drop the `newer` files, or ask git for the changed tests of every file again.
     root, base, shard = nightly
     module = load(root)
     registry(monkeypatch, module, {1: (4 * 3600, shard)})
@@ -448,6 +444,10 @@ def test_a_test_newer_than_the_map_is_selected_when_it_names_the_change(nightly,
         assert module.select(cov_map, "src/demo/core.py", before, head).tests == {
             "tests/test_core.py::test_used", "tests/test_added.py",
         }
+        asked, ask = [], module._git
+        monkeypatch.setattr(module, "_git", lambda *args: asked.append(args) or ask(*args))
+        module.select(cov_map, "src/demo/core.py", before, head)
+        assert [(args[0], args[-1]) for args in asked] == [("diff", "src/demo/core.py")]
     finally:
         git(root, "reset", "-q", "--hard", base)
 
