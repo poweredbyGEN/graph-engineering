@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import difflib
 import functools
@@ -168,12 +169,14 @@ class Selection(NamedTuple):
     static_paths: frozenset[str] = frozenset()
 
 
-def _load_names(node: ast.AST) -> set[str]:
-    return {
+@functools.lru_cache(maxsize=None)
+def _load_names(node: ast.AST) -> frozenset[str]:
+    # Trees are parsed once (`_tree`) and never changed, and one selection asks about the same statements many times.
+    return frozenset(
         child.id
         for child in ast.walk(node)
         if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load)
-    }
+    )
 
 
 def _literal_maps(tree: ast.Module) -> set[str]:
@@ -728,7 +731,13 @@ def _header_lines(source: str) -> set[int]:
 
 
 def _nodeid(value: object) -> bool:
-    if not isinstance(value, str) or any(char in value for char in "\r\n\0"):
+    return isinstance(value, str) and _nodeid_text(value)
+
+
+# One nightly names 21,000 tests four million times.
+@functools.lru_cache(maxsize=None)
+def _nodeid_text(value: str) -> bool:
+    if any(char in value for char in "\r\n\0"):
         return False
     path, sep, node = value.partition("::")
     return bool(
@@ -1000,15 +1009,17 @@ def fetch(shards: int, target: Path = MAP_PATH) -> dict:
         _fail("CI_COVERAGE_MAP_UNAVAILABLE", f"package list: {exc}")
     except (KeyError, TypeError, ValueError):
         _fail("CI_COVERAGE_MAP_INVALID", "package list")
+    pool = ThreadPoolExecutor(4)
     for pipeline in pipelines:
-        partials, commit, durations = [], None, {}
+        part = functools.partial("{}/{}/shard-{}.json.gz".format, settings().package_url, pipeline)
+        partials, commit, durations, coming = [], None, {}, {}
         expected_shards: int | None = None
         stamped_mode: bool | None = None
         k = 1
         try:
             while True:
                 record = json.loads(
-                    gzip.decompress(_get(f"{settings().package_url}/{pipeline}/shard-{k}.json.gz"))
+                    gzip.decompress(coming[k].result() if k in coming else _get(part(k)))
                 )
                 # An uploaded file counts only for the shard named inside its receipt.
                 if record["shard"] != k:
@@ -1045,6 +1056,7 @@ def fetch(shards: int, target: Path = MAP_PATH) -> dict:
                 if k == 1:
                     stamped_mode = has_count
                     expected_shards = record["shard_count"] if has_count else shards
+                    coming = {n: pool.submit(_get, part(n)) for n in range(2, expected_shards + 1)}
                 else:
                     if has_count != stamped_mode:
                         _fail(
@@ -1062,12 +1074,14 @@ def fetch(shards: int, target: Path = MAP_PATH) -> dict:
                         "CI_COVERAGE_NODE_DUPLICATE", f"pipeline {pipeline} shard {k}"
                     )
                 durations.update(record["node_durations"])
-                _validate_blocks(record.get("files"), _nodeid)
+                _validate_blocks(record.get("files"), lambda owners: all(o == SHARED or _nodeid(o) for o in owners))
                 partials.append(record["files"])
                 if k >= expected_shards:
                     break
                 k += 1
         except urllib.error.HTTPError as exc:
+            for download in coming.values():
+                download.cancel()
             if exc.code == 404:
                 continue  # that nightly did not finish publishing; try the one before.
             _fail(
@@ -1122,7 +1136,7 @@ def publish(path: Path, pipeline: int, shard: int) -> None:
     urllib.request.urlopen(request, timeout=120).close()
 
 
-def _validate_blocks(files: object, is_owner) -> None:
+def _validate_blocks(files: object, are_owners) -> None:
     if not isinstance(files, dict) or any(
         not isinstance(rel, str)
         or settings().source_module(rel) is None
@@ -1130,7 +1144,7 @@ def _validate_blocks(files: object, is_owner) -> None:
         or any(
             not isinstance(block, str)
             or not isinstance(owners, list)
-            or any(owner != SHARED and not is_owner(owner) for owner in owners)
+            or not are_owners(owners)
             for block, owners in blocks.items()
         )
         for rel, blocks in files.items()
@@ -1159,7 +1173,8 @@ def load(path: Path = MAP_PATH) -> dict:
     _validate_durations(value.get("node_durations"))
     _validate_blocks(
         value.get("files"),
-        lambda index: type(index) is int and 0 <= index < len(value["tests"]),
+        lambda owners: not owners
+        or (set(map(type, owners)) == {int} and min(owners) >= SHARED and max(owners) < len(value["tests"])),
     )
     return value
 

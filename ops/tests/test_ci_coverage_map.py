@@ -567,3 +567,18 @@ def test_a_map_is_read_whole_or_refused(nightly, monkeypatch, tmp_path, counts, 
         with pytest.raises(module.CoverageMapError, match=error):
             module.fetch(wanted, tmp_path / "map.json")
         assert not (tmp_path / "map.json").exists()
+
+
+@pytest.mark.parametrize("owners, fine", [([-1, 0, 4], True), ([], True), ([5], False), ([-2], False), ([True], False), (["0"], False)])
+def test_a_map_that_names_a_test_it_does_not_have_is_refused(nightly, monkeypatch, tmp_path, owners, fine):
+    # intent: a damaged map stops the selection instead of picking other tests. sabotage: drop the min, max or type check.
+    module, path = load(nightly[0]), tmp_path / "map.json"
+    registry(monkeypatch, module, {5: (4 * 3600, nightly[2])})
+    found = module.fetch(1, path)
+    next(iter(found["files"].values()))["probe"] = owners
+    path.write_text(json.dumps(found))
+    if fine:
+        assert module.load(path) == found
+    else:
+        with pytest.raises(module.CoverageMapError, match="CI_COVERAGE_MAP_INVALID"):
+            module.load(path)
