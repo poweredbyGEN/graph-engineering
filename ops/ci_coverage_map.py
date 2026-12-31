@@ -1216,10 +1216,12 @@ def _functions_at(commit: str, path: str) -> frozenset[str]:
 
 
 @functools.lru_cache(maxsize=4)
-def _changed_tests(since: str, commit: str) -> frozenset[str] | None:
-    """Test paths that differ between two full commit ids; None when git cannot say."""
-    changed = _git("diff", "--name-only", "--no-renames", since, commit, "--", *settings().tests)
-    return frozenset(changed.splitlines()) if changed is not None else None
+def _changed_tests(since: str, commit: str, directories: tuple[str, ...]) -> frozenset[str]:
+    """Test paths that differ between two full commit ids. A failure raises, so it is never remembered."""
+    changed = _git("diff", "--name-only", "--no-renames", since, commit, "--", *directories)
+    if changed is None:
+        _fail("CI_COVERAGE_DIFF_UNAVAILABLE", f"{since}..{commit}")
+    return frozenset(changed.splitlines())
 
 
 @functools.lru_cache(maxsize=4)
@@ -1460,9 +1462,7 @@ def select(cov_map: dict, rel: str, base: str, head: str) -> Selection | None:
                 static_paths.add(path)
     tests = _reconcile_nodes(tests, cov_map["source_commit"], head)
     # The map knows no test written since it was recorded: one that names this module or a changed function may run it.
-    newer = _changed_tests(cov_map["source_commit"], head)
-    if newer is None:
-        _fail("CI_COVERAGE_DIFF_UNAVAILABLE", f"{cov_map['source_commit']}..{head}")
+    newer = _changed_tests(cov_map["source_commit"], head, settings().tests)
     module = settings().source_module(settings().host(rel)) or rel
     named = {module.rpartition(".")[2], Path(rel).stem, *(name.rpartition(".")[2] for name in changed[rel])}
     sources = _sources(head)
@@ -1517,7 +1517,7 @@ def text_readers(rel: str, head: str) -> set[str]:
 
 
 @functools.lru_cache(maxsize=4096)
-def _defined_test_targets(source: str) -> set[str]:
+def _defined_test_targets(source: str) -> frozenset[str]:
     targets: set[str] = set()
     for node in _tree(source).body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1526,7 +1526,7 @@ def _defined_test_targets(source: str) -> set[str]:
             for child in node.body:
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     targets.add(f"{node.name}::{child.name}")
-    return targets
+    return frozenset(targets)
 
 
 def _reconcile_nodes(tests: set[str], source_commit: str, head: str) -> set[str]:
@@ -1536,7 +1536,7 @@ def _reconcile_nodes(tests: set[str], source_commit: str, head: str) -> set[str]
     # PR shards never fail pytest collection with 'ERROR: not found' (and widen modified
     # parametrized tests to their function node so all current variants run).
     head = _commit(head)
-    changed_files = _changed_tests(source_commit, head)
+    changed_files = _changed_tests(source_commit, head, settings().tests)
     if not changed_files:
         return tests
     reconciled: set[str] = set()
