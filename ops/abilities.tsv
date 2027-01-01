@@ -1,0 +1,116 @@
+ability	repo	test	status	reason
+#48 Translate every Director card and button	gen-workflow		open	
+#93 Finish after a refused clip without rewriting it	gen-workflow		open	
+#140 Compute freshness for Director outputs	gen-workflow		open	
+#144 Report affected Director outputs after an edit	gen-workflow		open	
+#169 Withdraw one source without discarding its analysis	gen-workflow		open	
+#177 Resolve omitted project handles in long chats	gen-workflow		open	
+#178 Surface saved instructions in Director facts	gen-workflow		open	
+#211 Reconcile an uncertain paid Task across Director turns	gen-workflow	tests/test_front_agent_turns.py::test_gen16317_repeated_paid_call_after_unknown_admission_charges_once	covered	
+#214 Finds going round in circles: the same error 3 times, 6 errors in a row, the same call 3 times, 6 rounds with nothing new; productive work has no limit	gen-workflow		open	
+#221 Preserve the requested ratio alongside a supported option	gen-workflow		open	
+#231 Free work cannot cost anything: code puts "no paid work" on every Vidsheet call of a free step, and the MCP then refuses any charge	gen-workflow	tests/test_chat_agent.py::test_free_step_vidsheet_writes_stamp_no_paid_spend_lock	covered	
+#232 Deduplicate admissions that are still uncertain	gen-workflow	tests/test_front_agent_turns.py::test_gen16347_pending_image_identity	covered	
+#234 A video has one Vidsheet: the first one made is kept with the project, a second is refused	gen-workflow	tests/test_front_agent_turns.py::test_gen15861_a_draft_is_in_the_project_and_compared_before_paid_work	covered	
+#236 Return to an earlier video in the same chat	gen-workflow		open	
+#237 Retain the edited Ask-tab sheet as a project source	gen-workflow		open	
+#241 Restore a selected idea's own Draft and render	gen-workflow		open	
+#242 Distinguish customer decisions from generated choices	gen-workflow		open	
+#244 Invalidate only media using the changed appearance	gen-workflow		open	
+#248 Opens an empty Vidsheet beside the chat as soon as GEN knows a video or ideas for one are wanted, so the customer sees something at once	gen-workflow		open	
+#249 Reuse the existing Draft on repeated creation	gen-workflow		open	
+#256 Keep card language when the answer has no plan	gen-workflow		open	
+#258 Detect silence and blank intervals in video review	gen-mcp-server		open	
+#260 Keep private skill inventory in sync with the release	gen-workflow		open	
+#264 Apply saved skill edits immediately	gen-workflow		open	
+#268 Report the actual status of a named video	gen-workflow		open	
+#269 Show a project's pending question across chats	gen-workflow		open	
+#274 Nobody named a number or a time: research takes 30 videos of the last 30 days; said numbers and "all" stay exact	gen-workflow		open	
+#276 Another, separate video in the same chat is a new project, never a change of the old one	gen-workflow	tests/test_front_agent_turns.py::test_gen15861_a_second_video_in_the_chat_has_its_own_project	covered	
+#277 Keep praise from triggering paid work	gen-workflow		open	
+#278 Keep comparisons and repeated values read-only	gen-workflow		open	
+#279 Avoid unsolicited replacement ideas	gen-workflow		open	
+#280 Apply a shared correction across displayed ideas	gen-workflow		open	
+#281 Reuse the source when requesting new cuts	gen-workflow		open	
+#282 Preserve singular and numbered clip requests	gen-workflow		open	
+#283 A content plan or calendar over a time without a number means one idea a day: a week 7, a month 30	gen-workflow		open	
+#284 Keep the requested count and duration across Stop	gen-workflow		open	
+#285 Keep future plans out of a request for advice	gen-workflow		open	
+#286 Resolve ambiguous saved characters by identity	gen-workflow		open	
+#287 Keep the named uploaded face across messages	gen-workflow		open	
+#288 Carry every visible role from a script	gen-workflow		open	
+#289 A channel without a face can still want people in one video	gen-workflow		open	
+#290 A new file does not push out an older one; an older one is dropped only when they say so or replace it	gen-workflow		open	
+#291 Correct the person attached to an uploaded face	gen-workflow		open	
+#292 Change one file's purpose without replacing it	gen-workflow		open	
+#293 Respect the requested use of uploaded audio	gen-workflow		open	
+#294 Ground the topic in the actual file	gen-workflow		open	
+#296 A bare link, a file, a button or a user name says nothing about the language; the chat keeps its language, a source never sets it	gen-workflow	tests/test_front_agent_turns.py::test_gen15935_every_turn_keeps_the_language_it_was_answered_in	covered	
+#297 Ask for the missing account before analysis	gen-workflow		open	
+#298 Carry the answer to a clarification into the next action	gen-workflow		open	
+#299 Require clear intent for consequential changes	gen-workflow		open	
+#300 "I paid" proves nothing by itself: "go on" checks the credits anew; ideas already shown can be looked at and another one built meanwhile; "just the free one" means the Draft	gen-workflow		open	
+#301 Redisplay a completed result without buying it again	gen-workflow		open	
+#303 Confirm a supported replacement for an unavailable format	gen-workflow		open	
+#305 Resolve conflicting timing before generation	gen-workflow		open	
+#306 Keep audio roles distinct for each supplied source	gen-workflow		open	
+#307 Apply a one-video exception without changing preferences	gen-workflow		open	
+#308 Remove a withdrawn rule without inventing its opposite	gen-workflow		open	
+#309 Find a prior project value by request	gen-workflow		open	
+#310 Bind an ordinal to the displayed list	gen-workflow		open	
+#314 Route Reddit communities to research	gen-workflow		open	
+#316 For a remake the original video is analysed in detail: finer model, 3 pictures a second	gen-workflow		open	
+#318 Honor the exact withdrawal of a lasting preference	gen-workflow		open	
+#324 Back from paying: the website sends a fixed mark, and the work goes on without a model reading it	gen-workflow	tests/test_front_agent_turns.py::test_gen15861_after_paying_the_director_goes_on	covered	
+#325 A run started by a schedule or repeated from a saved workflow	gen-workflow		open	test does not prove it, review 2027-01-01
+#332 Keep useful analysis when a required field is missing	gen-workflow		open	
+#333 Restore one saved value as a new revision	gen-workflow		open	
+#334 Preserve a fixed value when GEN revises a plan	gen-workflow		open	
+#336 Restrict a voice sample to its requested use	gen-workflow		open	
+#357 Goes on when 80 % of the videos are analysed or after 10 minutes, never waits for the last one	gen-workflow		open	
+#363 Resume the refused operation after funding	gen-workflow		open	
+#369 Reading a file is tried again when the job failed for a passing reason	gen-workflow	tests/test_front_agent_turns.py::test_gen15861_a_failed_read_is_tried_again_and_an_unpaid_one_asks	covered	
+#390 No credits: the turn stops at once with the upgrade message, also when other calls of the same message worked	gen-workflow	tests/test_front_agent_turns.py::test_gen16328_closing_refusal_delivers_the_sheet_with_the_tool_paywall	covered	
+#398 Require proof before another paid attempt	gen-workflow		open	
+#411 Keep the usable request when a credential is supplied	gen-workflow		open	
+#441 Keep generated media IDs in the project	gen-workflow		open	
+#458 Isolate a new video started by a button	gen-workflow		open	
+#460 A long pasted script is saved whole: the model only writes the mark `$turn_text` and code puts in the customer's full text	gen-workflow	tests/test_front_agent_turns.py::test_gen16025_a_quote_finds_the_text_and_all_of_it_is_the_script	covered	
+#463 "Another video", "a second one based on this" is a new project; nothing of the finished one is changed, and no paid video is rendered again	gen-workflow		open	test does not prove it, review 2027-01-01
+#472 Each call is written down before it is sent; a call with a used key is never sent again	gen-workflow	tests/test_chat_agent.py::test_front_paid_call_lost_answer_reuses_key_and_charges_once	covered	
+#482 Keep the selected character ID through edits	gen-workflow		open	
+#496 Keep earlier instructions through plan replacement	gen-workflow		open	
+#503 Every save is a new version of the whole project; no older version is ever overwritten	gen-workflow		open	
+#523 Bind a contextual edit to the selected row	gen-workflow		open	
+#550 Knows the customer's videos in other chats: "where is my video?" is answered from their status, by name	gen-workflow	tests/test_front_agent_turns.py::test_gen16042_the_other_chats_video_stays_known_after_a_job_and_in_the_next_message	covered	
+#561 Keep each idea's paid output with its board	gen-workflow		open	
+#589 Tells the model how long its texts are, because a model cannot count them against a limit	gen-workflow		open	
+#619 When such a message is refused or fails 5 times, nothing more happens: no second notice, no alarm, and its pictures are already marked as shown	gen-workflow	tests/contract/requests/test_gen10017_delivery.py::test_gen16330_mid_run_reply_refusal_sends_followup_and_restores_media	covered	
+#620 Render saved ideas while a sibling job runs	gen-mcp-server		open	
+#640 Retain numbered song choices for a later pick	gen-workflow		open	
+#641 Carry project rules through later turns	gen-workflow		open	
+#642 Preserve paid work across the funding pause	gen-workflow		open	
+#653 Reads, changes and rolls back a skill in the database without a release, with the old version kept	gen-workflow		open	test does not prove it, review 2027-01-01
+#659 A message said while jobs run is dropped when the time of the request (90 minutes, longer while jobs run) is over before it was sent	gen-workflow	tests/contract/requests/test_gen10017_delivery.py::test_gen16330_mid_run_reply_delivers_past_deadline	covered	
+#673 Cleans up: call texts older than 72 hours or beyond 1 GB are deleted	gen-workflow		open	test does not prove it, review 2027-01-01
+#697 Preserve all actions in a burst of messages	gen-workflow		open	
+#698 What happens to a waiting message when the customer presses Stop before it is read	gen-workflow	tests/test_front_agent_turns.py::test_gen15861_what_was_written_before_stop_stays_in_the_chat	covered	
+#707 Join a later paid call to its unresolved receipt	gen-workflow	tests/contract/requests/test_sync_restart_recovery.py::test_front_lost_answer_reconciles_once_against_postgres	covered	
+#734 Report failed Director jobs once across restarts	gen-workflow		open	
+#739 Read owned history when undoing a project edit	gen-workflow		open	
+#774 After paying, the refused work goes on by itself	gen-workflow		open	test does not prove it, review 2027-01-01
+#949 Persist Director media results as project facts	gen-workflow		open	
+#1042 Undo a finished sheet edit without rebuilding the video	gen-workflow		open	
+Right video panel opens at the start and stays open	limitless-fe		open	GEN/gen-qa PR 337 (SMK-206/SMK-208) merged 2027-01-01 in gen-qa; left open until tracked in limitless-fe
+Song card renders in chat with playable audio	limitless-fe		open	
+Voice card renders in chat with playable audio	limitless-fe		open	
+Video card renders final MP4 in chat and plays in place	limitless-fe	src/components/agents/__tests__/VidsheetChatCard.test.tsx::F1: desktop pane shows the final video card; Play plays in place and Download fetches the final MP4	covered	
+Picture card renders generated image in chat	limitless-fe	src/components/shared/chat/mcp-app/__tests__/McpMediaCards.test.tsx::renders the saved media image inside Generated media	covered	
+Clip card delivers saved clip idea with Draft only and Create full video	gen-mcp-server	tests/test_clip_cards.py::test_saved_clip_idea_result_omits_storyboard_for_empty_and_legacy_next_steps	covered	
+Saved idea card renders in chat with served controls once	limitless-fe		open	ChatMessageV2 T5 tests ideasRelay inline, not a saved-idea reload
+No raw media links shown in chat replies	gen-mcp-server		open	
+At most 3 action buttons shown per card or turn	gen-mcp-server		open	
+Answer shown once without duplicate delivery	gen-mcp-server	tests/test_duplicate_delivery.py::test_inline_revision_never_pushes	covered	
+Download MP3 exports audio mix from the video card	limitless-fe	src/components/agents/__tests__/VidsheetChatCard.test.tsx::exports $frames MP3 frames	covered	
+Edit a video without triggering a paid render	limitless-fe		open	
+Payment returns to the right video	limitless-fe		open	useCheckoutReturn covers /chat/c1 resume_request_id, not returning to the right video
